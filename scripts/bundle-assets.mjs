@@ -121,6 +121,8 @@ function walk(dir) {
 try {
   for (const pkg of [...DSH_PACKAGES, ...ADAPTER_PACKAGES]) {
     const dir = join(ROOT, 'packages', pkg)
+    // npm packs from each package directory and does not include the root license.
+    cpSync(join(ROOT, 'LICENSE'), join(dir, 'LICENSE'))
 
     // vault server (sources only)
     const serverTarget = join(dir, 'server')

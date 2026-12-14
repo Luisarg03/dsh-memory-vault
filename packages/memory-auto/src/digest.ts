@@ -3,7 +3,9 @@ import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import readline from 'node:readline'
 import { BlockAssembler, createUserMessage } from '@deepseek-ai/dsh-llm'
+import { extractTextContent } from '@deepseek-ai/dsh-llm/message'
 import type { FinishReason, GenerateOptions, Message } from '@deepseek-ai/dsh-llm'
+import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import type { Context } from '@deepseek-ai/cordis'
 
 // dsh-llm 0.2 removed the catch-all 'plugin' message source kind: producers
@@ -109,34 +111,31 @@ export async function fetchTagCatalog(
   }
 }
 
-export function transcriptOfDSM(events: any[]): string {
-  // DSH SessionEvent -> transcript
-  return (events ?? [])
-    .map((ev: any) => {
-      const t = ev?.type ?? ''
-      const d = ev?.data ?? ev
-      if (t === 'user/message' || t === 'user_message') {
-        const text = typeof d.text === 'string' ? d.text : typeof d.content === 'string' ? d.content : JSON.stringify(d).slice(0, 500)
-        return `## user\n${text}`
+export function transcriptOfDSM(events: readonly SessionEvent[]): string {
+  const lines: string[] = []
+  for (const event of events) {
+    switch (event.type) {
+      case 'user/message':
+      case 'assistant/message': {
+        const message = event.type === 'user/message' ? event.data : event.data.message
+        if (message.role === 'user' && message.source.kind !== 'user') break
+        const text = extractTextContent(message.content)
+        if (text) lines.push(`## ${message.role}\n${text}`)
+        break
       }
-      if (t === 'assistant/message' || t === 'assistant_message') {
-        const text = typeof d.text === 'string' ? d.text : typeof d.content === 'string' ? d.content : ''
-        return text ? `## assistant\n${text}` : null
+      case 'tool/call':
+        lines.push(`## tool_call ${event.data.name}\n${event.data.arguments.slice(0, 1000)}`)
+        break
+      case 'tool/result': {
+        const text = extractTextContent(event.data.message.content)
+        if (text) lines.push(`## tool_result\n${text.slice(0, 1000)}`)
+        break
       }
-      if (t === 'tool/call' || t === 'tool_call') {
-        const name = d.tool ?? d.name ?? 'tool'
-        const args = d.args ?? d.arguments ?? {}
-        return `## tool_call ${name}\n${JSON.stringify(args).slice(0, 1000)}`
-      }
-      if (t === 'tool/result' || t === 'tool_result') {
-        const out = typeof d.output === 'string' ? d.output : JSON.stringify(d).slice(0, 1000)
-        return `## tool_result\n${out}`
-      }
-      if (t.startsWith('compaction')) return `## ${t}\n${JSON.stringify(d).slice(0, 500)}`
-      return null
-    })
-    .filter((x): x is string => Boolean(x))
-    .join('\n\n')
+      default:
+        if (event.type.startsWith('compaction/')) lines.push(`## ${event.type}\n${JSON.stringify(event.data).slice(0, 500)}`)
+    }
+  }
+  return lines.join('\n\n')
 }
 
 /** Translate a terminal stream finish into a thrown error, mirroring dsh's own summarizers. */
@@ -380,7 +379,7 @@ export async function digestSessionDSM(
   sessionId: string,
   directory: string,
   project: string,
-  events: any[],
+  text: string,
   signal?: AbortSignal,
 ): Promise<void> {
   // Direct-call boundary: the plugin gates on verified projects before
@@ -389,12 +388,11 @@ export async function digestSessionDSM(
     log(`digest ${sessionId}: skip without verified project`)
     return
   }
-  const header = `## context\nproject: ${project}\ndirectory: ${directory}\n`
-  const transcript = (header + transcriptOfDSM(events)).trim()
-  if (!transcript) {
+  if (!text.trim()) {
     log(`digest skip ${sessionId}: empty`)
     return
   }
+  const transcript = `## context\nproject: ${project}\ndirectory: ${directory}\n\n${text.trim()}`
   if (transcript.length < (config.minTranscriptChars ?? MIN_DIGEST_TRANSCRIPT_CHARS)) {
     log(`digest skip ${sessionId}: too short ${transcript.length}`)
     return

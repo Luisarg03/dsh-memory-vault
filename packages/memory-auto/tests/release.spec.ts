@@ -1,7 +1,7 @@
 // Tests for the release guardrails. If these break, the publish workflow is
 // lying about what it verified — so they run in CI on every push.
 import { execFileSync } from 'node:child_process'
-import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -81,6 +81,12 @@ describe('tarball contents', () => {
 
   it('accepts a well-formed tarball', () => {
     expect(tarballProblems(good)).toEqual([])
+  })
+
+  it('requires the license in DSH and adapter tarballs', () => {
+    for (const [files, dir] of [[good, 'packages/memory-mcp'], [adapterGood, adapterDir]] as const) {
+      expect(tarballProblems(files.filter((f) => f !== 'package/LICENSE'), dir)).toContain('missing required file: package/LICENSE')
+    }
   })
 
   it('rejects a bundle that lost the server (the 0.1.0 failure)', () => {
@@ -240,8 +246,15 @@ describe('annotated tag detection', () => {
     rmSync(bare, { recursive: true, force: true })
     execFileSync('git', ['init', '-q', '--bare', bare])
     execFileSync('git', ['init', '-q', work])
-    writeFileSync(join(work, 'package.json'), JSON.stringify({ name: 'x', version: '9.9.9' }))
-    gitIn(work, 'add', 'package.json')
+    mkdirSync(join(work, 'scripts'))
+    for (const script of ['release-check.mjs', 'release-lib.mjs']) {
+      copyFileSync(join(ROOT, 'scripts', script), join(work, 'scripts', script))
+    }
+    for (const dir of PACKAGES) {
+      mkdirSync(join(work, dir), { recursive: true })
+      writeFileSync(join(work, dir, 'package.json'), JSON.stringify({ version: '9.9.10' }))
+    }
+    gitIn(work, 'add', '.')
     gitIn(work, ...IDENT, 'commit', '-qm', 'init')
     gitIn(work, 'remote', 'add', 'origin', bare)
     gitIn(work, 'tag', 'v9.9.9')
@@ -264,6 +277,15 @@ describe('annotated tag detection', () => {
 
   it('returns null when there is no origin to ask', () => {
     expect(remoteTagIsAnnotated(bare, 'v9.9.10', gitIn)).toBeNull()
+  })
+
+  it('requires strict publishing to run from the tagged commit', () => {
+    const args = [join(work, 'scripts', 'release-check.mjs'), '--tag', 'v9.9.10', '--strict']
+    expect(run(args).status).toBe(0)
+    gitIn(work, ...IDENT, 'commit', '--allow-empty', '-qm', 'another commit with the same version')
+    const result = run(args)
+    expect(result.status).toBe(1)
+    expect(result.stderr).toContain('not HEAD; check out v9.9.10 before publishing')
   })
 })
 

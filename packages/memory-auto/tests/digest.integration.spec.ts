@@ -90,10 +90,7 @@ describe('digest integration (real vault server over stdio)', () => {
       'sess-1',
       '/tmp/proj',
       'smoke2',
-      [
-        { type: 'user/message', data: { text: 'we decided uv manages the server environment and that is a fact worth remembering' } },
-        { type: 'assistant/message', data: { text: 'ok, noted' } },
-      ],
+      '## user\nwe decided uv manages the server environment and that is a fact worth remembering\n\n## assistant\nok, noted',
     )
     const md = join(vault, 'projects', 'smoke2', 'facts', 'uv-manages-the-server-environment.md')
     expect(existsSync(md)).toBe(true)
@@ -110,9 +107,7 @@ describe('digest integration (real vault server over stdio)', () => {
       maxTokens: 256,
       minTranscriptChars: 10_000,
     }
-    await digestSessionDSM(ctx, config, 'sess-short', '/tmp', 'smoke3', [
-      { type: 'user/message', data: { text: 'hi' } },
-    ])
+    await digestSessionDSM(ctx, config, 'sess-short', '/tmp', 'smoke3', 'hi')
     expect(existsSync(join(vault, 'projects', 'smoke3'))).toBe(false)
   })
 })
