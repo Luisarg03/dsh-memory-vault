@@ -142,21 +142,19 @@ jobs:
       - name: Test
         run: pnpm -r test
 
-      # Tag, both package.json versions and HEAD must agree before anything
+      # Tag, all package.json versions and HEAD must agree before anything
       # reaches the registry. --strict because CI checks out the tag itself.
       - name: Release guard
         run: node scripts/release-check.mjs --tag "${{ steps.tag.outputs.tag }}" --strict
 
       - name: Pack
         run: |
-          mkdir -p dist-tarballs
-          for pkg in memory-mcp memory-auto memory-pi memory-opencode; do
-            pnpm --filter "@luisarg/$pkg" pack --pack-destination dist-tarballs
+          tarballs="$PWD/dist-tarballs"
+          mkdir -p "$tarballs"
+          for dir in packages/memory-mcp packages/memory-auto packages/memory-pi packages/memory-opencode; do
+            (cd "$dir" && npm pack --ignore-scripts --pack-destination "$tarballs")
           done
-          # Fail here rather than at publish time if pnpm ever ignores the
-          # destination: an empty publish step is hard to read in the log.
-          ls -l dist-tarballs
-          test "$(ls dist-tarballs/*.tgz | wc -l)" -eq 4
+          test "$(ls "$tarballs"/*.tgz | wc -l)" -eq 4
 
       # The tarball is the artifact users install: no vault data, no .venv,
       # no __pycache__, and the bundled server must actually be in there.

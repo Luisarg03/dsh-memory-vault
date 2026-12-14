@@ -49,9 +49,10 @@ export function versionProblems(files) {
   return problems
 }
 
-/** Files every published tarball must contain (the bundled vault server). */
+/** Files every published tarball must contain. */
 export const REQUIRED_TARBALL_FILES = [
   'package/package.json',
+  'package/LICENSE',
   'package/server/server.py',
   'package/server/store.py',
   'package/server/requirements.txt',

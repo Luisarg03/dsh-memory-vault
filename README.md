@@ -36,9 +36,14 @@ derived from it.
 
 ## Install
 
+Use plugin version **0.3.2** for DSH **0.3.0-rc.2 or newer in the 0.3 series**.
+For DSH 0.2, stay on plugin version **0.3.1**. No version exemptions are needed.
+
+Once 0.3.2 is published to npm:
+
 ```sh
 # 1. install both plugins (npm, prebuilt — no build approvals, no repo clone)
-dsh plugin --profile web add @luisarg/memory-mcp@0.1.8 @luisarg/memory-auto@0.1.8
+dsh plugin --profile web add @luisarg/memory-mcp@0.3.2 @luisarg/memory-auto@0.3.2
 
 # 2. launch — first boot installs the vault server under $DSH_HOME (~/.dsh by
 #    default) and the vault starter at ~/.memories, automatically
@@ -52,33 +57,31 @@ dsh --profile web --dump-config | grep -A8 memory
 > resolve an older release. The bundled Python server is refreshed on every boot; the vault is
 > never overwritten — it copies only what is missing, so your entries survive upgrades.
 
-> **DSH 0.2**: from 0.1.8 the peer ranges include `@deepseek-ai/dsh-skill` and
-> `@deepseek-ai/dsh-llm` 0.2.0-rc.x, so the plugins install on DSH 0.2 without version
-> exemptions. 0.1.7 keeps working on DSH 0.2 if you grant the exemption the plugin manager
-> suggests (`dsh plugin allow-version @luisarg/memory-mcp@0.1.7 --dsh-version 0.2.0-rc.2
-> --accept-risk`), but upgrading is the clean path.
-
 > **Upgrading from 0.1.5**: the default vault moved from `$DSH_HOME/memory-vault` to
 > `~/.memories` (the central zone in [`docs/central-zone.md`](docs/central-zone.md)). Entries
 > written by 0.1.5 therefore stay in the old directory until you move them
 > (`rsync -a --ignore-existing ~/.dsh/memory-vault/projects/ ~/.memories/projects/`) or point
 > `DSH_MEMORY_PATH` back at it.
 
-**Developers** (local checkout instead of npm):
+**Install from a local checkout** (including before npm publication):
 
 ```sh
-dsh plugin --profile demo add ./packages/memory-mcp ./packages/memory-auto
+pnpm install --ignore-scripts
+pnpm build
+mkdir -p dist/releases
+pnpm -C packages/memory-mcp pack --pack-destination "$PWD/dist/releases"
+pnpm -C packages/memory-auto pack --pack-destination "$PWD/dist/releases"
+dsh plugin --profile web add "$PWD/dist/releases/luisarg-memory-mcp-0.3.2.tgz" "$PWD/dist/releases/luisarg-memory-auto-0.3.2.tgz"
 ```
 
-**Offline**: `pnpm --filter @luisarg/memory-mcp pack` and add the `.tgz` files. Installing the
-repo root from GitHub is **not** supported (the root has no `dsh.bundle`; pnpm lacks git
-subdirectory specs) — use npm or the tarball.
+Keep the local tarballs for subsequent package operations. Installing the repo root
+from GitHub is **not** supported (the root has no `dsh.bundle`) — use npm or the tarballs.
 
 Releases are published by CI: pushing a `v<version>` tag builds, tests, validates the tarballs
-and publishes both packages to npm with a
+and publishes all four packages to npm with a
 [provenance attestation](https://docs.npmjs.com/generated-provenance-statements), authenticated
-by GitHub OIDC — no publish token exists in this repository or on the maintainer's machine. What
-runs before an artifact ships is in [`docs/releasing.md`](docs/releasing.md).
+by GitHub OIDC without a publish token. What runs before an artifact ships is in
+[`docs/releasing.md`](docs/releasing.md).
 
 ## Components
 

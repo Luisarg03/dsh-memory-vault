@@ -1,8 +1,9 @@
 {
   "name": "@luisarg/memory-opencode",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "type": "module",
   "description": "opencode plugin: registers the memory vault MCP server and its skills",
+  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Luisarg03/dsh-memory-vault.git"

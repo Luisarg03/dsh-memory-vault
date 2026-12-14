@@ -101,12 +101,9 @@ if (tag !== undefined) {
   const head = git('rev-parse', 'HEAD')
   console.log(`release-check: tag ${tag} -> ${tagged.slice(0, 12)} (HEAD ${head.slice(0, 12)})`)
   if (tagged !== head) {
-    // CI checks out the tag itself, so this only warns for local runs where the
-    // publish commit is legitimately behind HEAD (docs commits after a release).
-    console.warn(
-      `release-check: note — ${tag} points at ${tagged.slice(0, 12)}, not HEAD; ` +
-        'the published gitHead will be the tagged commit. Publish from the tag to keep them equal.',
-    )
+    const message = `${tag} points at ${tagged.slice(0, 12)}, not HEAD; check out ${tag} before publishing`
+    if (has('--strict')) fail(message)
+    console.warn(`release-check: note — ${message}`)
   }
 }
 

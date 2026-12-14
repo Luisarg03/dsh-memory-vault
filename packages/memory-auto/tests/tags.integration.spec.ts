@@ -229,7 +229,7 @@ describe('tags contract integration (real vault server over stdio)', () => {
         'sess-tags',
         '/tmp',
         'digestproj',
-        [{ type: 'user/message', data: { text: 'looking at the ci pipeline cache behavior today' } }],
+        'looking at the ci pipeline cache behavior today',
       )
       expect(warnings.some((w) => w.includes('tag catalog unavailable'))).toBe(false)
     } finally {

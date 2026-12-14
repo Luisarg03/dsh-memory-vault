@@ -3,7 +3,9 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, write
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import type { StreamChunk } from '@deepseek-ai/dsh-llm'
+import type { PreStepDecision } from '@deepseek-ai/dsh-agent'
+import { createAssistantMessage, createUserMessage, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
+import { extractTextContent } from '@deepseek-ai/dsh-llm/message'
 import { apply } from '../src/index.js'
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '../../..')
@@ -52,7 +54,7 @@ const FACT_JSON = JSON.stringify([
 ])
 
 /** Scripted ctx.llm: yields the fact above as one text block, then finishes. */
-function scriptedLlm(): unknown {
+function scriptedLlm(prompts: string[]): unknown {
   const chunks: StreamChunk[] = [
     { type: 'block-start', index: 0, blockType: 'text' },
     { type: 'text-delta', index: 0, text: FACT_JSON },
@@ -61,7 +63,8 @@ function scriptedLlm(): unknown {
     { type: 'finish', reason: { kind: 'stop' } },
   ]
   return {
-    async *stream(): AsyncGenerator<StreamChunk> {
+    async *stream(options: GenerateOptions): AsyncGenerator<StreamChunk> {
+      prompts.push(...options.messages.map((message) => extractTextContent(message.content)))
       for (const c of chunks) yield c
     },
   }
@@ -70,12 +73,14 @@ function scriptedLlm(): unknown {
 interface Harness {
   ctx: any
   emit: (event: string, ...args: unknown[]) => Promise<unknown[]>
-  cleanups: Array<() => void>
+  cleanups: Array<() => void | Promise<void>>
+  prompts: string[]
 }
 
 function fakeHarness(): Harness {
   const handlers = new Map<string, Array<(...args: any[]) => unknown>>()
-  const cleanups: Array<() => void> = []
+  const cleanups: Harness['cleanups'] = []
+  const prompts: string[] = []
   const ctx: any = {
     on: (event: string, fn: (...args: any[]) => unknown) => {
       const list = handlers.get(event) ?? []
@@ -86,15 +91,16 @@ function fakeHarness(): Harness {
     inject: (_deps: unknown, cb: (c: unknown) => void) => {
       cb({ skills: { registerProvider: () => {} } })
     },
-    effect: (fn: () => () => void) => {
+    effect: (fn: () => Harness['cleanups'][number]) => {
       cleanups.push(fn())
       return () => {}
     },
-    llm: scriptedLlm(),
+    llm: scriptedLlm(prompts),
   }
   return {
     ctx,
     cleanups,
+    prompts,
     emit: async (event, ...args) => {
       const out: unknown[] = []
       for (const fn of handlers.get(event) ?? []) out.push(await fn(...args))
@@ -177,45 +183,64 @@ describe('plugin project guard (real handlers + real digest, stub MCP server)', 
     return harness
   }
 
-  const activity = (text: string) => ({ type: 'user/message', data: { text } })
+  const user = (text: string) => createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text }] })
+  const activity = (text: string) => ({ type: 'user/message', data: user(text) })
+  const session = (id: string, cwd: string, events: unknown[] = []) => ({ id, header: { cwd }, readEvents: async () => events })
+  const toolCall = (args: string) => ({ type: 'tool/call', data: { name: 'bash', arguments: args } })
+  const commit = toolCall(JSON.stringify({ command: 'git commit -m guard' }))
+  const enter = async (): Promise<PreStepDecision> => ({ kind: 'enter', messages: [user('existing context')] })
   const LONG_TEXT = 'working on the deploy pipeline retry logic today, uploads fail on flaky networks and need backoff'
 
   it('stores nothing and queues no checkpoint for an unverified project', async () => {
     const memlog = join(tmp('guard-log-'), 'mem.log')
     const h = boot(memlog)
-    const sid = 'sess-unknown'
+    const s = session('sess-unknown', unknownWork, [activity(LONG_TEXT)])
+    const payload = { agent: { session: s }, messages: [] }
 
-    await h.emit('session/created', { id: sid, cwd: unknownWork, events: [] })
-    await h.emit('session/event', { id: sid }, activity(LONG_TEXT))
-    // commit checkpoint path must also stop (nothing delivered at pre-step)
-    await h.emit('session/event', { id: sid }, { type: 'tool/call', data: { args: { command: 'git commit -m guard' } } })
-    const delivered: unknown[] = []
-    await h.emit('agent/pre-step', { agent: { sessionId: sid }, context: delivered }, async () => {})
-    expect(delivered).toEqual([])
-    // digest path must also stop (no store_* reaches the server)
-    await h.emit('session/disposed', { id: sid, events: [activity(LONG_TEXT)] })
+    await h.emit('session/created', s)
+    await h.emit('session/event', s, activity(LONG_TEXT))
+    await h.emit('session/event', s, commit)
+    expect(await h.emit('agent/pre-step', payload, enter)).toEqual([
+      { kind: 'enter', messages: [expect.objectContaining({ source: { kind: 'user' } })] },
+    ])
+    await h.emit('session/disposed', s)
     expect(memlogLines(memlog)).toEqual([])
   })
 
   it('keeps capturing for a verified project (digest stores, commit checkpoint delivers)', async () => {
     const memlog = join(tmp('guard-log-'), 'mem.log')
     const h = boot(memlog)
-    const sid = 'sess-known'
+    const assistant = createAssistantMessage({
+      content: [{ type: 'text', text: 'The deploy retries use exponential backoff.' }],
+      source: { provider: 'mock', model: 'mock' },
+    })
+    const s = session('sess-known', knownWork, [activity(LONG_TEXT), { type: 'assistant/message', data: { message: assistant } }, commit])
+    const payload = { agent: { session: s }, messages: [] }
 
-    await h.emit('session/created', { id: sid, cwd: knownWork, events: [] })
-    await h.emit('session/event', { id: sid }, activity(LONG_TEXT))
-    await h.emit('session/disposed', { id: sid, events: [activity(LONG_TEXT)] })
+    await h.emit('session/created', s)
+    await h.emit('session/event', s, activity(LONG_TEXT))
+    await h.emit('session/event', s, toolCall('{'))
+    const base = await enter()
+    expect(await h.emit('agent/pre-step', payload, async () => base)).toEqual([base])
+    await h.emit('session/event', s, commit)
+    expect(await h.emit('agent/pre-step', payload, async () => ({ kind: 'reject' }))).toEqual([{ kind: 'reject' }])
+    const [entered] = (await h.emit('agent/pre-step', payload, async () => base)) as PreStepDecision[]
+    expect(entered.kind).toBe('enter')
+    if (entered.kind !== 'enter') throw new Error('expected an admitted step')
+    expect(base.kind === 'enter' && base.messages).toHaveLength(1)
+    expect(entered.messages).toHaveLength(2)
+    expect(entered.messages[1]).toMatchObject({ id: expect.any(String), role: 'user', source: { kind: 'memory-auto' } })
+    expect(extractTextContent(entered.messages[1].content)).toContain('[memory-checkpoint] Memory capture after `git commit` in project `known-proj`.')
+    expect(await h.emit('agent/pre-step', payload, async () => base)).toEqual([base])
+
+    await h.emit('session/disposed', s)
+    expect(h.prompts.join('\n')).toContain(LONG_TEXT)
+    expect(h.prompts.join('\n')).toContain('The deploy retries use exponential backoff.')
+    expect(h.prompts.join('\n')).toContain('## tool_call bash\n{"command":"git commit -m guard"}')
 
     const stores = memlogLines(memlog).filter((l) => l.tool === 'store_fact')
     expect(stores.length).toBeGreaterThan(0)
     expect(stores.every((l) => l.project === 'known-proj')).toBe(true)
-
-    await h.emit('session/event', { id: sid }, { type: 'tool/call', data: { args: { command: 'git commit -m guard' } } })
-    const delivered: unknown[] = []
-    await h.emit('agent/pre-step', { agent: { sessionId: sid }, context: delivered }, async () => {})
-    expect(delivered.length).toBe(1)
-    expect(String(delivered[0])).toContain('[memory-checkpoint]')
-    expect(String(delivered[0])).toContain('known-proj')
   })
 
   it('revalidates after the key is fixed (no cached negative) and the dispose batch respects the gate', async () => {
@@ -223,35 +248,64 @@ describe('plugin project guard (real handlers + real digest, stub MCP server)', 
     const h = boot(memlog)
 
     // Unknown first: tracked but blocked.
-    await h.emit('session/created', { id: 'sess-late', cwd: unknownWork, events: [] })
-    await h.emit('session/event', { id: 'sess-late' }, activity(LONG_TEXT))
-    await h.emit('session/disposed', { id: 'sess-late', events: [activity(LONG_TEXT)] })
+    const s = session('sess-late', unknownWork, [activity(LONG_TEXT)])
+    const agent = { session: s }
+    await h.emit('session/created', s)
+    await h.emit('session/event', s, activity(LONG_TEXT))
+    await h.emit('agent/status', { agent, status: 'idle' })
+    const payload = { agent, messages: [] }
+    const base = await enter()
+    await h.emit('session/event', s, commit)
+    expect(await h.emit('agent/pre-step', payload, async () => base)).toEqual([base])
     expect(memlogLines(memlog)).toEqual([])
 
     // The user fixes the key by declaring a real project for that directory…
     writeFileSync(join(unknownWork, 'AGENTS.md'), '# fixed\nMemory project: known-proj\n')
-    // …and a fresh session in the same directory now captures (no stale negative).
-    await h.emit('session/created', { id: 'sess-fixed', cwd: unknownWork, events: [] })
-    await h.emit('session/event', { id: 'sess-fixed' }, activity(LONG_TEXT))
-    await h.emit('session/disposed', { id: 'sess-fixed', events: [activity(LONG_TEXT)] })
+    const [retried] = (await h.emit('agent/pre-step', payload, enter)) as PreStepDecision[]
+    if (retried.kind !== 'enter') throw new Error('expected an admitted step')
+    expect(extractTextContent(retried.messages[1].content)).toContain('Memory capture after `git commit`')
+    // …and the same session now captures (no stale negative).
+    await h.emit('agent/status', { agent, status: 'idle' })
     const stores = await waitFor(memlog, (lines) => lines.some((l) => l.tool === 'store_fact'))
     expect(stores.every((l) => l.project === 'known-proj')).toBe(true)
+    expect(h.prompts.join('\n')).toContain('working on the deploy pipeline retry logic')
+
+    await h.emit('session/event', s, { type: 'compaction/start', data: { compactionId: 'compact-1', turn: 1 } })
+    const [decision] = (await h.emit('agent/pre-step', { agent, messages: [] }, enter)) as PreStepDecision[]
+    if (decision.kind !== 'enter') throw new Error('expected an admitted step')
+    expect(extractTextContent(decision.messages[1].content)).toContain('End-of-session memory capture for project `known-proj`')
   })
 
-  it('dispose batch digests verified sessions and skips unverified ones', async () => {
+  it('waits for a session digest already running when the plugin unloads', async () => {
+    const memlog = join(tmp('guard-log-'), 'mem.log')
+    const h = boot(memlog)
+    const s = session('sess-closing', knownWork, [activity(LONG_TEXT)])
+    await h.emit('session/created', s)
+    await h.emit('session/event', s, activity(LONG_TEXT))
+
+    const digest = h.emit('session/disposed', s) // DSH does not await this event.
+    try {
+      await Promise.all(h.cleanups.map((cleanup) => cleanup()))
+      expect(memlogLines(memlog)).toEqual([{ tool: 'store_fact', project: 'known-proj' }])
+    } finally {
+      await digest
+    }
+  })
+
+  it('waits for the dispose batch and skips unverified sessions', async () => {
     const memlog = join(tmp('guard-log-'), 'mem.log')
     // Fresh unknown dir: no AGENTS.md anywhere above it, basename not in the vault.
     const unknown2 = tmp('guard-unknown2-')
     const h = boot(memlog)
 
-    await h.emit('session/created', { id: 'sess-batch-bad', cwd: unknown2, events: [] })
-    await h.emit('session/event', { id: 'sess-batch-bad' }, activity(LONG_TEXT))
-    await h.emit('session/created', { id: 'sess-batch-good', cwd: knownWork, events: [] })
-    await h.emit('session/event', { id: 'sess-batch-good' }, activity(LONG_TEXT))
+    const bad = session('sess-batch-bad', unknown2)
+    const good = session('sess-batch-good', knownWork)
+    await h.emit('session/created', bad)
+    await h.emit('session/event', bad, activity(LONG_TEXT))
+    await h.emit('session/created', good)
+    await h.emit('session/event', good, activity(LONG_TEXT))
 
-    for (const cleanup of h.cleanups) cleanup()
-    const lines = await waitFor(memlog, (l) => l.some((e) => e.tool === 'store_fact'))
-    expect(lines.length).toBeGreaterThan(0)
-    expect(lines.every((l) => l.project === 'known-proj')).toBe(true)
+    await Promise.all(h.cleanups.map((cleanup) => cleanup()))
+    expect(memlogLines(memlog)).toEqual([{ tool: 'store_fact', project: 'known-proj' }])
   })
 })

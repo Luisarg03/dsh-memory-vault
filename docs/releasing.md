@@ -44,9 +44,9 @@ provenance attestation.
 ```sh
 # 1. bump every package.json in lockstep (all four packages)
 pnpm release:bump 0.1.7
-pnpm -r build && pnpm -r test && pnpm release:check
+pnpm build && pnpm test && pnpm release:check
 
-# 2. merge the bump to main through a PR (the ruleset requires the CI check)
+# 2. merge the bump to main through a PR after build-test, audit and secrets pass
 
 # 3. tag the merged commit and push the tag
 git tag -a v0.1.7 -m "Release 0.1.7" && git push origin v0.1.7
@@ -57,11 +57,12 @@ Then the workflow takes over:
 1. fails fast if npm < 11.5.1 (Trusted Publishing requirement);
 2. `release-check.mjs --tag v0.1.7 --strict` — tag, all package versions and
    HEAD must agree, and the tree must be clean;
-3. packs every package and validates every tarball (`check-tarball.mjs`):
-   required bundled files present (per package: DSH plugins ship the dist build
-   and vault starter, adapters ship the rewritten skills), no vault data, no
-   build residue;
-4. `npm publish <tarball> --access public` per package, authenticated by OIDC.
+3. packs every package with `npm pack --ignore-scripts` and validates each
+   tarball (`check-tarball.mjs`): license and required bundled files present
+   (DSH plugins ship the dist build and vault starter, adapters ship rewritten
+   skills), no vault data or build residue;
+4. `npm publish --access public --ignore-scripts` from each package directory,
+   authenticated by OIDC. Publishing a tarball path does not use OIDC.
    A version already on npm is skipped, so a re-run resumes instead of failing;
 5. verifies the published `gitHead` equals the tag's commit;
 6. creates the GitHub Release for the tag.
@@ -71,12 +72,12 @@ If you must publish by hand (npm outage, hotfix), the equivalent manual path is
 and only then tag — the tag must point at the commit whose `package.json`
 versions actually reached npm.
 
-### One-time npm setup (done for the DSH plugins — the adapters need it)
+### npm Trusted Publisher setup
 
-Per package on npmjs.com → Settings: `@luisarg/memory-pi` and
-`@luisarg/memory-opencode` have never been published, so each one needs its
-Trusted Publisher entry **before** the first release (OIDC cannot create a
-package that does not exist).
+All four packages already exist on npm. Before pushing a release tag, verify
+the Trusted Publisher entry per package on npmjs.com → Settings. The `v0.3.1`
+workflow published the DSH plugins but failed at `@luisarg/memory-pi`, leaving
+both adapters on `0.3.0`.
 
 | Setting | Value |
 |---|---|
@@ -88,19 +89,15 @@ package that does not exist).
 | Allowed actions | `npm publish` |
 | Publishing access | *Require 2FA and disallow tokens* |
 
-The same setup is scriptable — one call per package (`npm` ≥ 11.5):
+An authenticated maintainer can check each entry with `npm trust list <package>`.
+If an entry is missing, it can be set from npmjs.com or with this command:
 
 ```sh
-for pkg in @luisarg/memory-mcp @luisarg/memory-auto @luisarg/memory-pi @luisarg/memory-opencode; do
-  npm trust github "$pkg" --file publish.yml --repo Luisarg03/dsh-memory-vault --env release --allow-publish -y
-done
+npm trust github <package> --file publish.yml --repo Luisarg03/dsh-memory-vault --env release --allow-publish
 ```
 
-Validate the parameters first with `--dry-run`, which does not prompt. The real
-call needs a one-time password: the account requires 2FA for writes and npm
-treats a trust change as an account operation, so it opens a browser auth flow
-and cannot be completed unattended. A mismatch between these fields and the
-workflow is what the publish job reports as
+Changing trust settings requires npm authentication and 2FA. A mismatch between
+these fields and the workflow can be reported as
 `404 ... OIDC token exchange error - package not found` followed by `ENEEDAUTH`
 — the package exists; it is the trust entry that does not match.
 
@@ -123,7 +120,11 @@ second release onward.
 | Actions pinned to commit SHAs, enforced repo-wide | workflows + `sha_pinning_required` | a retagged upstream action running unreviewed code |
 | Secret scanning + push protection, plus a token-pattern grep in CI | GitHub settings + `security.yml` | credentials committed into the repo |
 
-## Released versions
+## Early release history
+
+See [GitHub Releases](https://github.com/Luisarg03/dsh-memory-vault/releases)
+and the npm registry for newer releases. A failed workflow can leave a tag or
+individual packages published without a GitHub Release.
 
 | Tag | Published (UTC) | npm | Publish commit | Notes |
 |---|---|---|---|---|
@@ -135,7 +136,7 @@ second release onward.
 | [`v0.1.5`](../../releases/tag/v0.1.5) | 2026-09-17 18:53 | `0.1.5` | `6ebbd5f` | Bundled skills: `brain` + `checkpoint` in `memory-mcp`, `checkpoint-auto` in `memory-auto` (31 / 30 files). The verify step now polls the registry, so the release completed in a single dispatch. |
 | [`v0.1.6`](../../releases/tag/v0.1.6) | 2026-09-19 17:46 | `0.1.6` | `f46608a` | Vault default moved to `~/.memories` (31 / 30 files). 0.1.5 resolved an unset path to `$DSH_HOME/memory-vault`, so a profile with no explicit patch — the normal case — wrote to an empty vault while the central zone sat unused. Fixed in both resolvers, both bundle patches and `cli.py`, guarded by `tests/default-path.spec.ts`; the server directory still follows `$DSH_HOME`. |
 | [`v0.1.7`](../../releases/tag/v0.1.7) | 2026-09-19 18:25 | `0.1.7` | `40ef40c` | The server directory is refreshed on every boot (31 / 30 files). Until now the bootstrap copied it only when `server.py` was missing, so every install kept the Python code of the release that created it and no server fix could reach an existing user — including 0.1.6's own `cli.py`. Also: shipped skills corrected against the code (four triggers, only two of which queue a prompt; `memoryPath` default), `confidence` written on facts only, and PR CI now runs the root build so the packaged layout is tested before release day. |
-| [`v0.1.8`](../../releases/tag/v0.1.8) | 2026-10-01 14:15 | `0.1.8` | `8becac7` | DSH 0.2 support. The peer ranges pinned `dsh-skill` / `dsh-llm` below `0.2.0-0`, so DSH 0.2.0-rc.x refused both plugins unless a per-version exemption was granted. This release widens the ranges with `>=0.2.0-rc.1 <0.3.0-0` and aligns deps with the 0.2.0-rc.2 runtime (cordis 4.0.4, schemastery 3.18.4), after verifying against the runtime that every imported symbol and listened event is unchanged. dsh-llm 0.2 dropped the catch-all `'plugin'` message source, so memory-auto declares its own `'memory-auto'` kind; the five event hooks got typing casts that make both typechecks green again. Installs on DSH 0.2 no longer need `allow-version` exemptions. Current `latest`. |
+| [`v0.1.8`](../../releases/tag/v0.1.8) | 2026-10-01 14:15 | `0.1.8` | `8becac7` | DSH 0.2 support. The peer ranges pinned `dsh-skill` / `dsh-llm` below `0.2.0-0`, so DSH 0.2.0-rc.x refused both plugins unless a per-version exemption was granted. This release widens the ranges with `>=0.2.0-rc.1 <0.3.0-0` and aligns deps with the 0.2.0-rc.2 runtime (cordis 4.0.4, schemastery 3.18.4), after verifying against the runtime that every imported symbol and listened event is unchanged. dsh-llm 0.2 dropped the catch-all `'plugin'` message source, so memory-auto declares its own `'memory-auto'` kind; the five event hooks got typing casts that make both typechecks green again. Installs on DSH 0.2 no longer need `allow-version` exemptions. |
 
 Untagged on purpose: `3610064` (docs state of 0.1.0, pushed after its publish),
 `861d54b` (central zone `~/.memories`), `1220f71` and the CI/doc commits before
@@ -150,19 +151,11 @@ Untagged on purpose: `3610064` (docs state of 0.1.0, pushed after its publish),
 - **Never retag a pushed tag.** Publishing is not reversible: `npm unpublish`
   is heavily restricted after 72 h. A wrong publish commit needs a new version,
   not a moved tag.
-- **npm publish needs an OTP — in CI it doesn't.** The account has 2FA enabled
-  for writes, so a *manual* `npm publish` (or an agent) fails with 401
-  "You must provide a one-time pass" unless `--otp=<code>` is passed. The
-  `~/.npmrc` token is enough for reads (`whoami` succeeds) and not for writes.
-  The automated path needs none of this: OIDC Trusted Publishing is not a token
-  and is not subject to the OTP prompt. Once the Trusted Publisher is configured
-  on both packages, `~/.npmrc` should hold no publish token at all.
+- **CI does not use npm tokens or OTPs.** Fix a failed OIDC publish by checking
+  the package's Trusted Publisher settings, not by adding a token to CI.
 - **The registry is eventually consistent.** Right after a publish the plain
   `GET /@luisarg/<pkg>` can still serve metadata without the new version;
   `npm view <pkg>@<version>` or a cache-busted request is authoritative.
-- **`gh` CLI is authenticated** (logged in as `Luisarg03` since 2026-09-12), so
-  GitHub Releases can be created and red CI runs diagnosed with
-  `gh run view <id> --log-failed`. Note the job-logs API is admin-only for
-  other tools (/actions/jobs/<id>/logs → 403) and `gh` needs a writable cache:
-  set `XDG_CACHE_HOME` to a path inside the workspace when the sandbox blocks
-  `~/.cache/gh`.
+- **An authenticated GitHub maintainer can inspect failed logs** with
+  `gh run view <id> --log-failed`. The workflow creates the GitHub Release
+  after the registry checks pass.
