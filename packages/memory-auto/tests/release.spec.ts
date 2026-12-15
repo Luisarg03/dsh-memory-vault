@@ -1,7 +1,7 @@
 // Tests for the release guardrails. If these break, the publish workflow is
 // lying about what it verified — so they run in CI on every push.
 import { execFileSync } from 'node:child_process'
-import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -11,6 +11,7 @@ import {
   REQUIRED_ADAPTER_FILES,
   REQUIRED_DSH_FILES,
   ROOT,
+  SERVER_FILES,
   dirForTarballName,
   packageVersions,
   remoteTagIsAnnotated,
@@ -95,15 +96,37 @@ describe('tarball contents', () => {
   })
 
   it('rejects vault data leaking into the package', () => {
-    for (const leak of ['package/projects/x/decisions/a.md', 'package/memory.db', 'package/logs/x.log']) {
+    for (const leak of [
+      'package/projects/x/decisions/a.md', 'package/memory.db', 'package/logs/x.log',
+      'package/server/benchmarks/results/parity-baseline.json', 'package/server/test_retrieval_caches.py',
+    ]) {
       expect(tarballProblems([...good, leak]).some((p) => p.includes('forbidden'))).toBe(true)
     }
   })
 
+  it('bundles only the server files needed in production', () => {
+    for (const dir of PACKAGES) {
+      expect(readdirSync(join(ROOT, dir, 'server')).sort(), dir).toEqual([...SERVER_FILES].sort())
+    }
+  })
+
   it('rejects build residue', () => {
-    for (const junk of ['package/server/__pycache__/x.pyc', 'package/server/.venv/bin/python']) {
+    for (const junk of [
+      'package/server/__pycache__/x.pyc',
+      'package/server/.venv/bin/python',
+      'package/server/.venv-pip/bin/python',
+      'package/server/.venv-pip.lock',
+      'package/server/.venv-pip.repair/x',
+      'package/server/.venv-pip.old/x',
+    ]) {
       expect(tarballProblems([...good, junk]).some((p) => p.includes('forbidden'))).toBe(true)
     }
+  })
+
+  it('requires the pip fallback helper in server tarballs', () => {
+    expect(tarballProblems(good.filter((f) => f !== 'package/server/pip_bootstrap.py')).some((p) =>
+      p.includes('missing required file: package/server/pip_bootstrap.py'),
+    )).toBe(true)
   })
 
   it('is not fooled by a file that merely mentions node_modules', () => {
@@ -183,6 +206,43 @@ describe('bundle-assets call sites', () => {
       expect(scripts.prepare ?? '', `${pkg} prepare must not bundle`).not.toContain('bundle-assets')
       for (const [name, cmd] of Object.entries(scripts)) {
         expect(cmd, `${pkg}:${name}`).not.toContain('bundle-assets')
+      }
+    }
+  })
+})
+
+describe('bundled adapter skills', () => {
+  // These files are generated artifacts (`pnpm bundle`), not tracked by hand.
+  // That is why the skill-name assertions live here instead of in the
+  // canonical SKILL.md sources: a stale bundle should fail CI after the root
+  // build rather than silently shipping the wrong server name. The check is
+  // deliberately cheap and reads only the generated files.
+  const adapterSkills = [
+    { pkg: 'packages/memory-pi', prefix: 'mcp__memory-server__*' },
+    { pkg: 'packages/memory-opencode', prefix: 'memory-server_*' },
+  ]
+
+  it('generates every adapter skill with that adapter\'s server name and prefix', () => {
+    for (const { pkg, prefix } of adapterSkills) {
+      const skillsDir = join(ROOT, pkg, 'skills')
+      const skillFiles = existsSync(skillsDir)
+        ? readdirSync(skillsDir, { withFileTypes: true })
+          .filter((entry) => entry.isDirectory())
+          .map((entry) => join(skillsDir, entry.name, 'SKILL.md'))
+          .filter((file) => existsSync(file))
+        : []
+      expect(skillFiles.length, `${pkg}: run pnpm bundle first`).toBeGreaterThan(0)
+      for (const file of skillFiles) {
+        const text = readFileSync(file, 'utf8')
+        expect(text, `${file} still carries the DSH name`).not.toContain('named `memory`')
+        expect(text, `${file} still carries the DSH prefix`).not.toContain('mcp__memory__')
+        if (text.includes('plugin\'s tools')) {
+          expect(text, `${file} should name memory-server`).toContain('named `memory-server`')
+          expect(text, `${file} should use the adapter prefix`).toContain(prefix)
+          if (pkg.endsWith('memory-opencode')) {
+            expect(text, `${file} still carries the PI prefix`).not.toContain('mcp__memory-server__')
+          }
+        }
       }
     }
   })

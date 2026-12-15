@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
@@ -51,17 +52,25 @@ def vault_write_lock(vault: Path) -> Iterator[None]:
     vault = Path(vault)
     vault.mkdir(parents=True, exist_ok=True)
     lock_path = vault / LOCK_FILENAME
-    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
     try:
+        if not stat.S_ISREG(lock_path.lstat().st_mode):
+            raise ValueError(f"vault lock must be a regular file: {lock_path}")
+    except FileNotFoundError:
+        pass
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(lock_path, flags, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(f"vault lock must be a regular file: {lock_path}")
         if fcntl is not None:
             fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
-    finally:
         try:
+            yield
+        finally:
             if fcntl is not None:
                 fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
+    finally:
+        os.close(fd)
 
 
 def atomic_write_text(path: Path, text: str) -> None:

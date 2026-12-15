@@ -1,4 +1,5 @@
 # Mirror of the dependencies in pyproject.toml — keep in sync by hand.
 # Used only by launcher.mjs' pip fallback on hosts without uv.
-mcp>=1.2.0
+mcp>=2.2.0,<3
+opentelemetry-api>=1.45.2
 PyYAML>=6.0

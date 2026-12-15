@@ -12,13 +12,15 @@ import json
 import os
 import re as _re
 import sqlite3
+import stat as _stat
 import uuid
+from collections import Counter
 from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
 
 from cli import get_memory_path
-from registry import build_type_maps, load_type_registry
+from registry import build_type_maps, load_type_registry, validate_directory_segment
 from tags import (
     VOCAB_FILENAME,
     VocabularyError,
@@ -32,13 +34,14 @@ from tags import (
     vault_write_lock,
 )
 
-# ponytail: registry-derived globals, initialized once at module load.
+# The type registry is fixed at startup; restart the server to apply edits.
 _registry_maps = build_type_maps(load_type_registry(get_memory_path()))
 
 VALID_TYPES: set[str] = _registry_maps["valid_types"]
 _TYPE_DIR_MAP: dict[str, str] = _registry_maps["type_dir_map"]
 _TYPE_LABEL_MAP: dict[str, str] = _registry_maps["type_label_map"]
 _DIR_TO_SINGULAR: dict[str, str] = _registry_maps["dir_to_singular"]
+_LABEL_TO_TYPE = {label: _DIR_TO_SINGULAR[d] for d, label in _TYPE_LABEL_MAP.items()}
 _type_order: list[str] = _registry_maps["type_order"]
 _extraction_types: list[dict] = _registry_maps["extraction_types"]
 
@@ -48,6 +51,160 @@ SOURCE_KINDS = frozenset({"article", "transcript", "pdf", "video", "link", "othe
 
 class SourceImmutableError(Exception):
     """Raised when attempting to modify an existing Source entry."""
+
+
+def validate_project_key(project: object) -> str:
+    """Return a canonical vault project key or raise ValueError.
+
+    Keys are vault-relative paths below ``projects/`` using ``/`` separators
+    only. Already-safe single segments are kept verbatim (unicode, internal
+    spaces and dots are legal); no trimming/case-folding/Unicode normalization
+    happens. Rejected: non-strings, empty strings, leading/trailing spaces,
+    absolute paths, Windows drive prefixes, backslashes, empty segments
+    (``a//b``, trailing ``/``), ``.``/``..`` segments, and NUL/CR/LF control
+    characters that would corrupt frontmatter or path handling.
+    """
+    return "/".join(_validated_relpath_parts(project))
+
+
+def contained_path(root: Path, *parts: str) -> Path:
+    """Resolve ``root.joinpath(*parts)`` while refusing escapes and symlinks.
+
+    ``root`` is a trusted vault directory; it is resolved once (symlinks in the
+    vault configuration's own path are trusted). Every part must be one
+    already-safe path segment (no separators, empty, ``.`` or ``..``, NUL/CR/LF,
+    drive prefix or leading slash). Each existing component down to the target
+    is checked with ``lstat`` (no symlink anywhere below the vault root); every
+    non-final component must be a directory, and an existing leaf must be a
+    regular file or directory. Missing components are fine — the returned path
+    is ``resolved_root / parts`` and still inside the vault. Directories are
+    never created here. Callers should re-run this after creating directories,
+    since nothing prevents a concurrent filesystem change between check and
+    write.
+    """
+    try:
+        resolved_root = Path(root).resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"untrusted vault root {root!s}: {exc}") from exc
+    cleaned = [validate_directory_segment(part, label="path segment") for part in parts]
+    current = resolved_root
+    for index, part in enumerate(cleaned):
+        current = current / part
+        try:
+            st = os.lstat(current)
+        except FileNotFoundError:
+            # Rest of the path is missing too: lexical join under the trusted
+            # resolved root, no symlink can exist in the missing suffix.
+            return resolved_root.joinpath(*cleaned)
+        except OSError as exc:
+            raise ValueError(f"cannot inspect {current}: {exc}") from exc
+        if _stat.S_ISLNK(st.st_mode):
+            raise ValueError(f"symlink not allowed inside vault path: {current}")
+        is_last = index == len(cleaned) - 1
+        if is_last:
+            if not (_stat.S_ISREG(st.st_mode) or _stat.S_ISDIR(st.st_mode)):
+                raise ValueError(
+                    f"existing target is not a regular file or directory: {current}"
+                )
+        elif not _stat.S_ISDIR(st.st_mode):
+            raise ValueError(
+                f"path component is not a directory: {current}"
+            )
+    return resolved_root.joinpath(*cleaned)
+
+
+def _ensure_contained_dirs(root: Path, *parts: str) -> Path:
+    path = contained_path(root, *parts)
+    path.mkdir(parents=True, exist_ok=True)
+    return contained_path(root, *parts)
+
+
+def _require_regular_file(path: Path, label: str) -> None:
+    """Require an existing regular file; missing paths are left to callers."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise ValueError(f"cannot inspect {label}: {exc}") from exc
+    if _stat.S_ISLNK(st.st_mode) or not _stat.S_ISREG(st.st_mode):
+        raise ValueError(f"{label} is not a regular file: {path}")
+
+
+def _preflight_project_index(memory_path: Path, project: str) -> Path:
+    proj_rel = ("projects", *validate_project_key(project).split("/"))
+    final = contained_path(memory_path, *proj_rel, "index.md")
+    _require_regular_file(final, "project index")
+    for name in _type_order:
+        path = contained_path(memory_path, *proj_rel, name)
+        if path.exists() and not path.is_dir():
+            raise ValueError(f"not a type directory: {path}")
+    return final
+
+
+def _safe_vault_relative_path(root: Path, md: Path) -> str:
+    """Return ``md`` as a contained vault-relative POSIX path (strict)."""
+    resolved_root = Path(root).resolve(strict=True)
+    candidate = Path(md)
+    if not candidate.is_absolute():
+        candidate = resolved_root / candidate
+    try:
+        rel = candidate.relative_to(resolved_root)
+    except ValueError as exc:
+        raise ValueError(
+            f"path escapes the vault root: {md}"
+        ) from exc
+    if not rel.parts:
+        raise ValueError("path must not be the vault root itself")
+    rel_parts = rel.parts
+    # Re-run the strict component chain on the existing parts; a missing tail
+    # is allowed for paths not written yet.
+    contained_path(resolved_root, *rel_parts)
+    return rel.as_posix()
+
+
+def file_relpath_for(vault: Path, md_path: Path | str) -> str:
+    """Vault-relative POSIX path for an entry file (``projects/...`` or ``raw/...``).
+
+    Pure path math over the filesystem state: rejects absolute targets outside
+    the vault, ``..`` traversal and any symlinked component (including a
+    symlinked ``projects``/``raw`` root or leaf). Missing files are allowed so
+    callers may compute the mapping before/after the write.
+    """
+    return _safe_vault_relative_path(Path(vault), Path(md_path))
+
+
+def entry_file_relpath(conn: sqlite3.Connection, entry_id: str) -> str | None:
+    """Read the recorded vault-relative file for ``entry_id`` (or None)."""
+    row = conn.execute(
+        "SELECT relpath FROM entry_files WHERE entry_id = ?", (entry_id,)
+    ).fetchone()
+    return row[0] if row is not None else None
+
+
+def _validated_relpath_parts(relpath: object) -> tuple[str, ...]:
+    if not isinstance(relpath, str) or not relpath:
+        raise ValueError("invalid entry relpath: must be a non-empty string")
+    return tuple(validate_directory_segment(part, label="path segment") for part in relpath.split("/"))
+
+
+def set_entry_file(
+    conn: sqlite3.Connection, entry_id: str, relpath: str | None
+) -> None:
+    """Set/upsert or delete the entry_files row for ``entry_id`` (no commit).
+
+    The caller owns the transaction. Assigning a relpath already owned by a
+    different entry raises ``sqlite3.IntegrityError`` (UNIQUE), fail-closed.
+    """
+    if relpath is None:
+        conn.execute("DELETE FROM entry_files WHERE entry_id = ?", (entry_id,))
+        return
+    _validated_relpath_parts(relpath)
+    conn.execute(
+        "INSERT INTO entry_files (entry_id, relpath) VALUES (?, ?) "
+        "ON CONFLICT(entry_id) DO UPDATE SET relpath = excluded.relpath",
+        (entry_id, relpath),
+    )
 
 
 def _slug(text: str, max_len: int = 50) -> str:
@@ -71,36 +228,30 @@ def _first_non_heading_line(content: str) -> str:
     return ""
 
 
-def _parse_frontmatter(text: str) -> tuple[dict | None, str | None]:
+def _parse_frontmatter(lines: list[str]) -> tuple[dict, int] | None:
     """Tiny YAML frontmatter parser for OKF-style blocks.
 
     Handles flat `key: value` pairs, inline arrays `[a, b, c]`, and quoted
-    strings. Returns (frontmatter_dict, error). Error is None on success;
-    frontmatter_dict is None on failure.
+    strings. Return the fields and the closing line, or None if invalid.
     """
-    lines = text.splitlines()
     if not lines or lines[0].rstrip() != "---":
-        return None, "no frontmatter block (file must start with `---`)"
-    end = None
-    for i in range(1, len(lines)):
-        if lines[i].rstrip() == "---":
-            end = i
+        return None
+    for end in range(1, len(lines)):
+        if lines[end].rstrip() == "---":
             break
-    if end is None:
-        return None, "unterminated frontmatter block"
+    else:
+        return None
 
     fm: dict = {}
     for raw in lines[1:end]:
         stripped = raw.strip()
         if not stripped or stripped.startswith("#"):
             continue
-        if ":" not in stripped:
-            return None, f"malformed frontmatter line: {raw!r}"
-        key, _, value = stripped.partition(":")
-        key = key.strip()
-        value = value.strip()
-        fm[key] = _parse_value(value)
-    return fm, None
+        key, sep, value = stripped.partition(":")
+        if not sep:
+            return None
+        fm[key.strip()] = _parse_value(value.strip())
+    return fm, end
 
 
 def _parse_value(raw: str):
@@ -152,18 +303,19 @@ def _write_okf_file(
         base_filename = f"{date}-{slug}.md"
 
     if project is None:
-        okf_dir = memory_path / "raw"
+        dir_parts = ("raw",)
     else:
-        okf_dir = memory_path / "projects" / project / entry_type
-    okf_dir.mkdir(parents=True, exist_ok=True)
-
-    okf_path = okf_dir / base_filename
+        canonical_project = validate_project_key(project)
+        dir_parts = ("projects", *canonical_project.split("/"), entry_type)
+    okf_path = contained_path(memory_path, *dir_parts, base_filename)
     if okf_path.exists():
         # Disambiguate by appending -2, -3, ...
         stem = okf_path.stem
         suffix_n = 2
         while True:
-            candidate = okf_dir / f"{stem}-{suffix_n}.md"
+            candidate = contained_path(
+                memory_path, *dir_parts, f"{stem}-{suffix_n}.md"
+            )
             if not candidate.exists():
                 okf_path = candidate
                 break
@@ -198,6 +350,8 @@ def _write_okf_file(
     frontmatter_lines.append("")
     frontmatter_lines.append(content)
 
+    _ensure_contained_dirs(memory_path, *dir_parts)
+    _require_regular_file(contained_path(memory_path, *dir_parts, okf_path.name), "entry Markdown")
     atomic_write_text(okf_path, "\n".join(frontmatter_lines))
     return okf_path
 
@@ -222,24 +376,21 @@ def _replace_frontmatter_tags(text: str, tags: list[str]) -> str:
     return "\n".join(lines)
 
 
-def _parse_okf_file_uncached(path: str | Path) -> dict | None:
+def _parse_okf_file_uncached(path: str) -> dict | None:
     """Parse an OKF Markdown file. Returns an entry dict or None on failure."""
-    path = Path(path)
     try:
-        text = path.read_text(encoding="utf-8")
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
     except Exception:
         return None
 
-    fm, err = _parse_frontmatter(text)
-    if err or not fm:
+    lines = text.splitlines()
+    parsed = _parse_frontmatter(lines)
+    if parsed is None:
         return None
+    fm, end = parsed
 
-    # Map type label (e.g., "Decision") -> dir (e.g., "decisions") -> singular
-    # (e.g., "decision"). Use a direct label->dir reverse map.
-    type_label = str(fm.get("type", ""))
-    label_to_dir = {v: k for k, v in _TYPE_LABEL_MAP.items()}
-    dir_name = label_to_dir.get(type_label, "")
-    entry_type = _DIR_TO_SINGULAR.get(dir_name, "")
+    entry_type = _LABEL_TO_TYPE.get(str(fm.get("type", "")))
     if not entry_type:
         return None
 
@@ -261,21 +412,18 @@ def _parse_okf_file_uncached(path: str | Path) -> dict | None:
         except (TypeError, ValueError):
             pass
 
-    # Cut the body at the line that closes the frontmatter — the same rule
-    # _parse_frontmatter/_replace_frontmatter_tags use. Splitting on the bare
-    # "---" substring corrupts the body whenever a frontmatter value contains
-    # one (e.g. `description: range 0.2---0.3`), leaving the entry unresolvable.
-    lines = text.splitlines()
-    end = next(
-        (i for i in range(1, len(lines)) if lines[i].rstrip() == "---"), None
-    )
-    content = "\n".join(lines[end + 1:]).strip() if end is not None else ""
+    content = "\n".join(lines[end + 1:]).strip()
     ts = str(fm.get("timestamp", ""))
+    file_path = Path(path)
+    project = fm.get("project")
+    if "project" not in fm:
+        parts = file_path.parts
+        project = parts[-3] if len(parts) >= 3 else ""
 
     return {
-        "id": path.stem,
+        "id": file_path.stem,
         "entry_type": entry_type,
-        "project": str(fm.get("project", path.parts[-3] if len(path.parts) >= 3 else "")),
+        "project": str(project),
         "content": content,
         "description": str(fm.get("description", "")),
         "tags": json.dumps(tags),
@@ -289,26 +437,48 @@ def _parse_okf_file_uncached(path: str | Path) -> dict | None:
 
 
 @lru_cache(maxsize=50000)
-def _parse_okf_file_cached(path_str: str, mtime_ns: int, size: int) -> dict | None:
-    return _parse_okf_file_uncached(Path(path_str))
+def _parse_okf_file_cached(
+    path_str: str,
+    dev: int,
+    ino: int,
+    ctime_ns: int,
+    mtime_ns: int,
+    size: int,
+    mode: int,
+) -> dict | None:
+    return _parse_okf_file_uncached(path_str)
 
 
 def _parse_okf_file(path: str | Path) -> dict | None:
-    """Cache-fronted OKF parse keyed by (mtime_ns, size).
+    """Cache-fronted OKF parse keyed by identity + metadata of the file.
 
     The Markdown scan path re-parses the same files on every retrieval; this
     keeps the parse cached until the file changes on disk (any writer, any
     process — the mtime check makes hand-edits visible exactly as before).
+    ``dev``/``ino``/``ctime_ns``/``mode`` cover same-size, same-mtime
+    replacements (``os.replace`` changes the inode and ctime; ``utime``
+    changes ctime). One ``lstat`` per parse; symlinks are refused (they are
+    never followed by the cache).
     Returns a fresh shallow copy so callers may mutate the result (e.g.
     ``entry["project"] = key``) without corrupting the cache. The entry dict
     is flat (scalar values), so a shallow copy is sufficient.
     """
     path_str = os.fspath(path)
     try:
-        st = os.stat(path_str)
+        st = os.lstat(path_str)
     except OSError:
         return None
-    entry = _parse_okf_file_cached(path_str, st.st_mtime_ns, st.st_size)
+    if _stat.S_ISLNK(st.st_mode) or not _stat.S_ISREG(st.st_mode):
+        return None
+    entry = _parse_okf_file_cached(
+        path_str,
+        st.st_dev,
+        st.st_ino,
+        st.st_ctime_ns,
+        st.st_mtime_ns,
+        st.st_size,
+        st.st_mode,
+    )
     return dict(entry) if entry is not None else None
 
 
@@ -360,6 +530,7 @@ class MemoryStore:
         self, tags: list[str] | None
     ) -> tuple[list[str], list[str]]:
         """Normalize incoming tags, persist valid new ones. Hold the lock."""
+        _require_regular_file(self.storage_path / VOCAB_FILENAME, "tag vocabulary")
         vocab = load_vocabulary(self.storage_path)
         canonical, new_tags = normalize_tags(tags, vocab, register=True)
         if new_tags:
@@ -367,20 +538,20 @@ class MemoryStore:
         return canonical, new_tags
 
     def _vocab_readonly(self) -> dict:
-        """Query-side vocabulary, cached by (mtime_ns, size).
+        """Query-side vocabulary, cached by file identity + metadata.
 
         ``normalize_tags(..., register=False)`` and ``list_tags`` only read
         the vocabulary, so the parsed dict is safe to share here. Registering
-        code (``_normalize_for_store`` and the upsert paths) must always load
-        fresh — it mutates and persists the catalog. A missing file caches the
-        empty catalog until one appears; a corrupt file stays a hard error
-        (load_vocabulary raises on every call, nothing is cached).
+        code must always load fresh, since it mutates the catalog. A corrupt
+        vocabulary stays a hard error; only valid parses are cached.
         """
         try:
-            st = (self.storage_path / VOCAB_FILENAME).stat()
-            key = (st.st_mtime_ns, st.st_size)
-        except OSError:
-            key = None
+            st = (self.storage_path / VOCAB_FILENAME).lstat()
+        except FileNotFoundError:
+            return {"canonical": {}}
+        if not _stat.S_ISREG(st.st_mode):
+            raise VocabularyError("vocabulary is not a regular file")
+        key = (st.st_dev, st.st_ino, st.st_ctime_ns, st.st_mtime_ns, st.st_size)
         cached = getattr(self, "_vocab_cache", None)
         if cached is not None and cached[0] == key:
             return cached[1]
@@ -399,33 +570,53 @@ class MemoryStore:
 
     def _entry_files(self, project: str, entry_type: str) -> list[Path]:
         """Markdown files for one project/type (nested keys like a/b work)."""
-        # ponytail: "/" inside one path component resolves as nesting on posix.
-        type_path = self.storage_path / "projects" / project / self._type_dir(entry_type)
-        if not type_path.is_dir():
+        try:
+            canonical_project = validate_project_key(project)
+            type_dir = self._type_dir(entry_type)
+            type_path = contained_path(
+                self.storage_path, "projects", *canonical_project.split("/"), type_dir
+            )
+        except (KeyError, ValueError):
             return []
-        return [
-            f for f in sorted(type_path.glob("*.md")) if f.name != "index.md"
-        ]
+        try:
+            entries = list(os.scandir(type_path))
+        except OSError:
+            return []
+        files: list[Path] = []
+        for entry in entries:
+            try:
+                if not entry.is_file(follow_symlinks=False):
+                    continue
+            except OSError:
+                continue
+            if entry.name.endswith(".md") and entry.name != "index.md":
+                files.append(type_path / entry.name)
+        return sorted(files)
 
     @property
     def db(self) -> sqlite3.Connection:
         assert self._db is not None, "MemoryStore.initialize() must be called first"
         return self._db
 
+    def _check_storage_files(self) -> None:
+        for name in ("memory.db", "memory.db-wal", "memory.db-shm", "memory.db-journal", VOCAB_FILENAME):
+            _require_regular_file(self.storage_path / name, name)
+
     def initialize(self) -> None:
         """Open DB, set WAL, create tables + FTS5, validate integrity."""
         self.storage_path.mkdir(parents=True, exist_ok=True)
-        (self.storage_path / "projects").mkdir(exist_ok=True)
+        self.storage_path = self.storage_path.resolve(strict=True)
+        self._check_storage_files()
+        _ensure_contained_dirs(self.storage_path, "projects")
 
         db_path = self.storage_path / "memory.db"
         if db_path.exists() and db_path.stat().st_size > 0:
             try:
-                # timeout=30: with WAL a live vault may be written by another
-                # client (DSH + opencode). Without it the probe waits only 5 s
-                # and a busy lock surfaces as "corrupt database".
                 test_conn = sqlite3.connect(str(db_path), timeout=30)
-                row = test_conn.execute("PRAGMA integrity_check").fetchone()
-                test_conn.close()
+                try:
+                    row = test_conn.execute("PRAGMA integrity_check").fetchone()
+                finally:
+                    test_conn.close()
                 if row[0].lower() != "ok":
                     raise RuntimeError(f"integrity check failed: {row[0]}")
             except sqlite3.DatabaseError as e:
@@ -464,6 +655,10 @@ class MemoryStore:
             CREATE TRIGGER IF NOT EXISTS entries_ad AFTER DELETE ON entries BEGIN
                 INSERT INTO entries_fts(entries_fts, rowid, content, tags) VALUES ('delete', old.rowid, old.content, old.tags);
             END;
+            CREATE TABLE IF NOT EXISTS entry_files (
+                entry_id TEXT PRIMARY KEY REFERENCES entries(id) ON DELETE CASCADE,
+                relpath TEXT NOT NULL UNIQUE
+            );
         """
         )
         # The UNIQUE index is on dedup_key (enforced by the column constraint).
@@ -505,8 +700,7 @@ class MemoryStore:
             )
         if not content or not content.strip():
             raise ValueError("content must not be empty")
-        if not project or not project.strip():
-            raise ValueError("project must not be empty")
+        project = validate_project_key(project)
         if not (0.0 <= confidence <= 1.0):
             raise ValueError(f"confidence must be between 0.0 and 1.0, got {confidence}")
         if confidence < min_confidence:
@@ -519,34 +713,36 @@ class MemoryStore:
 
         dedup_key = self._make_dedup_key(entry_type, project, content)
         now = datetime.now(timezone.utc).isoformat()
-        vocab_file = self.storage_path / "tag-vocabulary.json"
+        vocab_file = self.storage_path / VOCAB_FILENAME
         created_files: list[Path] = []
         replaced_files: list[tuple[Path, str]] = []
         committed = False
 
         with vault_write_lock(self.storage_path):
+            self._check_storage_files()
+            _preflight_project_index(self.storage_path, project)
+            existing = self.db.execute(
+                "SELECT * FROM entries WHERE dedup_key = ?", (dedup_key,)
+            ).fetchone()
+            target = self._resolve_entry_file(
+                project, entry_type, dedup_key, existing["content"], entry_id=existing["id"],
+            ) if existing else None
             # Backup the vocabulary under the lock so a concurrent writer's
             # newer vocab is never clobbered by our rollback.
             vocab_backup = (
                 vocab_file.read_text(encoding="utf-8") if vocab_file.exists() else None
             )
+            vocab_written = False
+            vocab = load_vocabulary(self.storage_path)
+            canonical, new_tags = normalize_tags(tags, vocab, register=True)
             try:
-                canonical, new_tags = self._normalize_for_store(tags)
-
-                # 1. Dedup check against SQLite (derived index) before writing files
-                existing = self.db.execute(
-                    "SELECT * FROM entries WHERE dedup_key = ?", (dedup_key,)
-                ).fetchone()
 
                 if existing:
                     stored = _tags_list(existing["tags"])
                     valid_hist, invalid_hist = split_valid(stored)
-                    vocab = load_vocabulary(self.storage_path)
                     exist_canon, exist_new = normalize_tags(
                         valid_hist, vocab, register=True
                     )
-                    if exist_new:
-                        save_vocabulary(self.storage_path, vocab)
                     base = stable_union(exist_canon, [])
                     for old in invalid_hist:
                         if old not in base:
@@ -554,14 +750,15 @@ class MemoryStore:
                     final_tags = stable_union(base, canonical)
                     all_new = stable_union(exist_new, new_tags)
 
-                    target = self._resolve_entry_file(
-                        project, entry_type, dedup_key, content
-                    )
+                    assert target is not None
                     original = target.read_text(encoding="utf-8")
+                    patched = _replace_frontmatter_tags(original, final_tags)
+                    atomic_write_text(target, patched)
                     replaced_files.append((target, original))
-                    atomic_write_text(
-                        target, _replace_frontmatter_tags(original, final_tags)
-                    )
+                    if all_new:
+                        save_vocabulary(self.storage_path, vocab)
+                        vocab_written = True
+                    set_entry_file(self.db, existing["id"], file_relpath_for(self.storage_path, target))
 
                     self.db.execute(
                         """UPDATE entries
@@ -569,7 +766,7 @@ class MemoryStore:
                                openspec_change_id = ?, updated_at = ?
                            WHERE dedup_key = ?""",
                         (
-                            content,
+                            existing["content"],
                             json.dumps(final_tags),
                             confidence,
                             openspec_change_id,
@@ -606,8 +803,12 @@ class MemoryStore:
                         timestamp=now,
                     )
                     created_files.append(okf_path)
+                    if new_tags:
+                        save_vocabulary(self.storage_path, vocab)
+                        vocab_written = True
 
                     entry_id = str(uuid.uuid4())
+                    relpath = file_relpath_for(self.storage_path, okf_path)
                     self._insert_row(
                         entry_id,
                         entry_type,
@@ -619,6 +820,7 @@ class MemoryStore:
                         dedup_key,
                         now,
                         now,
+                        relpath=relpath,
                     )
                     committed = True  # _insert_row commits
                     row = self.db.execute(
@@ -652,20 +854,61 @@ class MemoryStore:
                         atomic_write_text(path, original)
                     except OSError:
                         pass
-                try:
+                if vocab_written:
                     if vocab_backup is None:
-                        if vocab_file.exists():
-                            vocab_file.unlink()
+                        vocab_file.unlink(missing_ok=True)
                     else:
                         atomic_write_text(vocab_file, vocab_backup)
-                except OSError:
-                    pass
                 raise
 
     def _resolve_entry_file(
-        self, project: str, entry_type: str, dedup_key: str, content: str
+        self,
+        project: str,
+        entry_type: str,
+        dedup_key: str,
+        content: str,
+        entry_id: str | None = None,
     ) -> Path:
         """Find the single Markdown file holding this entry. Fail closed."""
+        relpath = None
+        if entry_id is not None:
+            try:
+                relpath = entry_file_relpath(self.db, entry_id)
+            except sqlite3.OperationalError as exc:
+                if "no such table: entry_files" in str(exc):
+                    relpath = None
+                else:
+                    raise
+        if relpath is not None:
+            parts = _validated_relpath_parts(relpath)
+            if project:
+                expected_prefix = (
+                    "projects",
+                    *validate_project_key(project).split("/"),
+                    self._type_dir(entry_type),
+                )
+                if (
+                    len(parts) != len(expected_prefix) + 1
+                    or parts[: len(expected_prefix)] != expected_prefix
+                    or not parts[-1].endswith(".md")
+                ):
+                    raise RuntimeError(
+                        f"entry file mapping for {project}/{entry_type} points "
+                        f"outside its expected directory: {relpath!r}"
+                    )
+            target = contained_path(self.storage_path, *parts)
+            parsed = _parse_okf_file(target)
+            if parsed is None:
+                raise RuntimeError(
+                    f"entry Markdown missing for {project}/{entry_type}: "
+                    "index row exists but no file matches, refusing to sync"
+                )
+            if parsed["content"] != "\n".join(content.splitlines()).strip():
+                raise RuntimeError(
+                    f"body divergence for {project}/{entry_type} in {target.name}: "
+                    "index and file disagree, refusing to sync"
+                )
+            return target
         candidates: list[Path] = []
         for path in self._entry_files(project, entry_type):
             parsed = _parse_okf_file(path)
@@ -673,7 +916,7 @@ class MemoryStore:
                 continue
             if self._make_dedup_key(entry_type, project, parsed["content"]) != dedup_key:
                 continue
-            if parsed["content"] != content:
+            if parsed["content"] != "\n".join(content.splitlines()).strip():
                 raise RuntimeError(
                     f"body divergence for {project}/{entry_type} in {path.name}: "
                     "index and file disagree, refusing to sync"
@@ -703,10 +946,13 @@ class MemoryStore:
         dedup_key: str,
         created_at: str,
         updated_at: str,
+        *,
+        relpath: str | None = None,
+        commit: bool = True,
     ) -> None:
-        """Insert (or replace) one row in the entries table and commit."""
+        """Insert a row and its Markdown mapping; optionally commit together."""
         self.db.execute(
-            """INSERT OR REPLACE INTO entries
+            """INSERT INTO entries
                (id, entry_type, project, content, tags, confidence,
                 openspec_change_id, dedup_key, created_at, updated_at)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
@@ -723,7 +969,10 @@ class MemoryStore:
                 updated_at,
             ),
         )
-        self.db.commit()
+        if relpath is not None:
+            set_entry_file(self.db, entry_id, relpath)
+        if commit:
+            self.db.commit()
 
     def upsert_profile(
         self,
@@ -740,16 +989,16 @@ class MemoryStore:
         """
         if not content or not content.strip():
             raise ValueError("content must not be empty")
-        if not project or not project.strip():
-            raise ValueError("project must not be empty")
+        project = validate_project_key(project)
 
         dedup_key = f"profile:{project}"
         now = datetime.now(timezone.utc).isoformat()
         entry_type = "profile"
-        vocab_file = self.storage_path / "tag-vocabulary.json"
+        vocab_file = self.storage_path / VOCAB_FILENAME
         committed = False
 
         with vault_write_lock(self.storage_path):
+            self._check_storage_files()
             # Backup the vocabulary under the lock so a concurrent writer's
             # newer vocab is never clobbered by our rollback.
             vocab_backup = (
@@ -875,41 +1124,34 @@ class MemoryStore:
         slug = _slug(title)
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
 
-        vocab_file = self.storage_path / "tag-vocabulary.json"
+        vocab_file = self.storage_path / VOCAB_FILENAME
         committed = False
         with vault_write_lock(self.storage_path):
+            self._check_storage_files()
+            okf_path = contained_path(self.storage_path, "raw", f"{slug}.md")
+            _require_regular_file(okf_path, "source Markdown")
+            url_dedup_key = f"source:url:{url}"
+            existing_by_url = self.db.execute(
+                "SELECT * FROM entries WHERE dedup_key = ?", (url_dedup_key,)
+            ).fetchone()
+            if existing_by_url:
+                return {
+                    "id": existing_by_url["id"], "slug": existing_by_url["id"],
+                    "created": False, "updated": False,
+                    "tags": _tags_list(existing_by_url["tags"]), "new_tags": [],
+                }
             # Backup the vocabulary under the lock so a concurrent writer's
             # newer vocab is never clobbered by our rollback.
             vocab_backup = (
                 vocab_file.read_text(encoding="utf-8") if vocab_file.exists() else None
             )
+            vocab = load_vocabulary(self.storage_path)
+            canonical, new_tags = normalize_tags(tags, vocab, register=True)
+            vocab_written = False
             try:
-                canonical, new_tags = self._normalize_for_store(tags)
-
-                # Check dedup by source_url first (stored in dedup_key)
-                url_dedup_key = f"source:url:{url}"
-                existing_by_url = self.db.execute(
-                    "SELECT * FROM entries WHERE dedup_key = ?",
-                    (url_dedup_key,),
-                ).fetchone()
-                if existing_by_url:
-                    # Immutable no-op: same URL returns the entry untouched,
-                    # including its tags.
-                    return {
-                        "id": existing_by_url["id"],
-                        "slug": existing_by_url["id"],
-                        "created": False,
-                        "updated": False,
-                        "tags": _tags_list(existing_by_url["tags"]),
-                        "new_tags": [],
-                    }
-
                 # Slug collision: raise if a different URL reuses the slug with
                 # different content; otherwise _write_okf_file disambiguates
                 # with a numeric suffix.
-                raw_dir = self.storage_path / "raw"
-                raw_dir.mkdir(parents=True, exist_ok=True)
-                okf_path = raw_dir / f"{slug}.md"
                 if okf_path.exists():
                     existing_text = okf_path.read_text(encoding="utf-8")
                     new_body = content or ""
@@ -939,11 +1181,15 @@ class MemoryStore:
                         extra_fields=extra_fields,
                     )
                     slug = created_path.stem
+                    if new_tags:
+                        save_vocabulary(self.storage_path, vocab)
+                        vocab_written = True
 
                     # Insert into SQLite
                     entry_id = slug
                     # Dedup key uses URL so same URL always maps to same entry
                     dedup_key = f"source:url:{url}"
+                    relpath = file_relpath_for(self.storage_path, created_path)
                     self._insert_row(
                         entry_id,
                         "source",
@@ -955,6 +1201,7 @@ class MemoryStore:
                         dedup_key,
                         now,
                         now,
+                        relpath=relpath,
                     )
                     committed = True  # _insert_row commits
                 except BaseException:
@@ -985,23 +1232,40 @@ class MemoryStore:
                 # stale backup would clobber a concurrent writer's newer vocab.
                 if committed:
                     raise
-                try:
+                if vocab_written:
                     if vocab_backup is None:
-                        if vocab_file.exists():
-                            vocab_file.unlink()
+                        vocab_file.unlink(missing_ok=True)
                     else:
                         atomic_write_text(vocab_file, vocab_backup)
-                except OSError:
-                    pass
                 raise
 
     def _scan_sources(self) -> list[dict]:
         """Scan raw/ for Source entries, sorted by file name descending."""
-        raw_dir = self.storage_path / "raw"
-        if not raw_dir.is_dir():
+        try:
+            raw_dir = contained_path(self.storage_path, "raw")
+        except ValueError:
             return []
+        try:
+            st = os.lstat(raw_dir)
+        except OSError:
+            return []
+        if _stat.S_ISLNK(st.st_mode) or not _stat.S_ISDIR(st.st_mode):
+            return []
+        try:
+            scan = list(os.scandir(raw_dir))
+        except OSError:
+            return []
+        files: list[Path] = []
+        for item in scan:
+            try:
+                if item.is_symlink():
+                    continue
+                if item.is_file(follow_symlinks=False) and item.name.endswith(".md"):
+                    files.append(raw_dir / item.name)
+            except OSError:
+                continue
         entries: list[dict] = []
-        for f in sorted(raw_dir.glob("*.md"), key=lambda p: p.name, reverse=True):
+        for f in sorted(files, key=lambda p: p.name, reverse=True):
             entry = _parse_okf_file(f)
             if entry:
                 entry["project"] = ""
@@ -1021,8 +1285,9 @@ class MemoryStore:
         ``projects/org/repo/decisions/x.md``). Exclusions filter keys before
         any file body is read.
         """
-        projects_dir = self.storage_path / "projects"
-        if not projects_dir.is_dir():
+        try:
+            projects_dir = contained_path(self.storage_path, "projects")
+        except ValueError:
             return
         if entry_type == "source":
             return
@@ -1030,44 +1295,83 @@ class MemoryStore:
             wanted = {_TYPE_DIR_MAP.get(entry_type, entry_type + "s")}
         else:
             wanted = set(_TYPE_DIR_MAP.values())
-        # Scoped walk: a project filter only ever selects that key's subtree,
-        # so a vault-wide rglob is pure waste (it dominated every no-query
-        # retrieval). Nested keys resolve as directories (org/repo). The
-        # key == project filter below is unchanged, so nested siblings
-        # (projects/org also containing projects/org/repo) behave exactly as
-        # before. Keys that would escape projects/ yield nothing.
+        try:
+            st = os.lstat(projects_dir)
+        except OSError:
+            return
+        if _stat.S_ISLNK(st.st_mode) or not _stat.S_ISDIR(st.st_mode):
+            return
         walk_root = projects_dir
         if project is not None:
-            proj_path = Path(project)
-            if proj_path.is_absolute() or ".." in proj_path.parts:
+            if not isinstance(project, str):
                 return
-            walk_root = projects_dir / proj_path
-            if not walk_root.is_dir():
+            try:
+                canonical_project = validate_project_key(project)
+                walk_root = contained_path(
+                    projects_dir, *canonical_project.split("/")
+                )
+            except ValueError:
                 return
-        # Plain-string walk: pathlib's relative_to/is_relative_to dominated the
-        # per-file cost (profiling: the whole scan was relative_to). Sorting by
-        # rel-path parts tuples is exactly Path.__lt__ order (it compares
-        # str(p).split(sep) tuples; every path here shares the projects_dir
-        # prefix, so comparing the suffix is equivalent) on a case-sensitive
-        # filesystem, which fcntl-locked vaults require anyway.
-        root_str = str(projects_dir)
-        root_len = len(root_str) + 1
-        found: list[tuple[tuple[str, ...], str]] = []
-        for dirpath, _dirnames, filenames in os.walk(walk_root):
-            for name in filenames:
-                if name.endswith(".md"):
-                    rel = (dirpath + os.sep + name)[root_len:]
-                    found.append((rel.split(os.sep), rel))
-        found.sort()
-        for rel_parts, rel in found:
-            if len(rel_parts) < 3 or rel_parts[-2] not in wanted:
+            if _project_excluded(project, excludes):
+                return
+            try:
+                st = os.lstat(walk_root)
+            except OSError:
+                return
+            if _stat.S_ISLNK(st.st_mode) or not _stat.S_ISDIR(st.st_mode):
+                return
+        root_len = len(str(projects_dir)) + 1
+        walk_root_str = str(walk_root)
+        found: list[tuple[tuple[str, ...], str, str]] = []
+        stack: list[tuple[str, bool]] = [(walk_root_str, project is not None)]
+        while stack:
+            dirpath, is_root = stack.pop()
+            try:
+                with os.scandir(dirpath) as it:
+                    entries = list(it)
+            except OSError:
                 continue
-            key = "/".join(rel_parts[:-2])
+            dirnames: list[str] = []
+            filenames: list[str] = []
+            for entry in entries:
+                try:
+                    if entry.is_symlink():
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        dirnames.append(entry.name)
+                    elif entry.is_file(follow_symlinks=False):
+                        filenames.append(entry.name)
+                except OSError:
+                    continue
+            if project is not None:
+                # An exact project only has entries directly in its type dirs.
+                if is_root:
+                    dirnames = [d for d in dirnames if d in wanted]
+                    for name in sorted(dirnames, reverse=True):
+                        stack.append((os.path.join(dirpath, name), False))
+                    continue
+                dirnames.clear()
+            else:
+                for name in sorted(dirnames, reverse=True):
+                    stack.append((os.path.join(dirpath, name), False))
+            parts = tuple(dirpath[root_len:].split(os.sep))
+            if len(parts) < 2 or parts[-1] not in wanted:
+                continue
+            key = "/".join(parts[:-1])
             if project is not None and key != project:
                 continue
             if _project_excluded(key, excludes):
                 continue
-            yield key, os.path.join(root_str, rel)
+            prefix = dirpath + os.sep
+            found.extend(
+                (parts + (name,), key, prefix + name)
+                for name in filenames
+                if name.endswith(".md") and name != "index.md"
+            )
+        # The same path-parts order as sorted(Path.rglob), including timestamp ties.
+        found.sort()
+        for _, key, path in found:
+            yield key, path
 
     def _profile_rows(
         self,
@@ -1138,11 +1442,14 @@ class MemoryStore:
                 f"max_results must be a positive int, got {max_results!r}"
             )
         excludes = list(exclude_projects or [])
-        if entry_type == "source" and project:
-            raise ValueError(
-                "entry_type='source' cannot be combined with 'project': "
-                "sources are global"
-            )
+        if project is not None:
+            project = validate_project_key(project)
+        if entry_type == "source":
+            if project is not None:
+                raise ValueError(
+                    "entry_type='source' cannot be combined with 'project': "
+                    "sources are global"
+                )
         canon_tags, _ = self._normalize_for_query(tags) if tags else ([], [])
         terms = _fts_terms(query) if query else []
 
@@ -1201,10 +1508,11 @@ class MemoryStore:
             results.extend(self._profile_rows(project, excludes, []))
 
         if canon_tags:
+            wanted_tags = set(canon_tags)
             results = [
                 r
                 for r in results
-                if any(t in _tags_list(r.get("tags")) for t in canon_tags)
+                if not wanted_tags.isdisjoint(_tags_list(r.get("tags")))
             ]
 
         results.sort(key=lambda r: r.get("updated_at", ""), reverse=True)
@@ -1235,6 +1543,8 @@ class MemoryStore:
             raise ValueError(f"limit must be an int in [1, 50], got {limit!r}")
         excludes = list(exclude_projects or [])
         filtered = project is not None or bool(excludes)
+        if project is not None:
+            project = validate_project_key(project)
         vocab = self._vocab_readonly()
         canon_map = vocab.get("canonical") or {}
 
@@ -1248,16 +1558,19 @@ class MemoryStore:
                     f"ambiguous alias {tok!r}: claimed by {ambiguous[key]}"
                 )
 
-        counts: dict[str, int] = {}
+        # Many entries have the same tag list; decode each distinct list once.
+        tag_lists: Counter[str] = Counter()
         for _key, md in self._iter_project_files(project, None, excludes):
             entry = _parse_okf_file(md)
-            if not entry:
-                continue
-            for t in dict.fromkeys(_tags_list(entry.get("tags"))):
-                counts[t] = counts.get(t, 0) + 1
+            if entry:
+                tag_lists[entry["tags"]] += 1
         for prow in self._profile_rows(project, excludes, []):
-            for t in dict.fromkeys(_tags_list(prow.get("tags"))):
-                counts[t] = counts.get(t, 0) + 1
+            tag_lists[prow["tags"]] += 1
+
+        counts: Counter[str] = Counter()
+        for raw, n in tag_lists.items():
+            for t in set(_tags_list(raw)):
+                counts[t] += n
 
         items = []
         for name, meta in canon_map.items():
@@ -1347,10 +1660,11 @@ class MemoryStore:
         # CAS + writes share one lock with the row/file reads: without it,
         # two concurrent applies with the same expected_revision both pass.
         with vault_write_lock(self.storage_path):
+            self._check_storage_files()
             if entry_type == "profile":
-                if not project or not str(project).strip():
+                if project is None or not isinstance(project, str) or project == "":
                     raise ValueError("project is required for profile tags")
-                project = str(project).strip()
+                project = validate_project_key(project)
                 row = self.db.execute(
                     "SELECT * FROM entries WHERE project = ? AND entry_type = 'profile'",
                     (project,),
@@ -1364,7 +1678,7 @@ class MemoryStore:
                     )
                 target = ("profile", dict(row), None)
             elif entry_type == "source":
-                if project is not None and str(project).strip() != "":
+                if project is not None and project != "":
                     raise ValueError(
                         "sources are global: project must be omitted or empty"
                     )
@@ -1374,19 +1688,51 @@ class MemoryStore:
                 ).fetchone()
                 if row is None:
                     raise RuntimeError(f"source {entry_id!r} not found")
-                src_file = self.storage_path / "raw" / f"{entry_id}.md"
-                if not src_file.is_file():
+                if (
+                    not entry_id
+                    or "/" in entry_id
+                    or "\\" in entry_id
+                    or entry_id in (".", "..")
+                ):
+                    raise RuntimeError(f"invalid source id {entry_id!r}")
+                # Source retag uses the indexed raw path when present; a
+                # reindex-renamed source must still be a direct raw/<name>.md
+                # file and keep its database/URL identity.
+                try:
+                    mapped = entry_file_relpath(self.db, entry_id)
+                except sqlite3.OperationalError as exc:
+                    if "no such table: entry_files" in str(exc):
+                        mapped = None
+                    else:
+                        raise
+                rel = f"raw/{entry_id}.md" if mapped is None else mapped
+                rel_parts = _validated_relpath_parts(rel)
+                if len(rel_parts) != 2 or rel_parts[0] != "raw" or not rel_parts[-1].endswith(".md"):
                     raise RuntimeError(
-                        f"source Markdown missing for {entry_id!r}: "
-                        "index row exists but no file matches, refusing to retag"
+                        f"source file mapping for {entry_id!r} is outside raw/: "
+                        f"{rel!r}"
+                    )
+                src_file = contained_path(self.storage_path, *rel_parts)
+                parsed = _parse_okf_file(src_file)
+                if parsed is None or parsed["entry_type"] != "source":
+                    raise RuntimeError(f"missing or invalid Source Markdown: {rel}")
+                if parsed["content"] != "\n".join(row["content"].splitlines()).strip():
+                    raise RuntimeError(
+                        f"source body divergence for {entry_id!r} in "
+                        f"{rel_parts[-1]}: index and file disagree, refusing to retag"
+                    )
+                source_url = parsed.get("source_url")
+                if (source_url or row["dedup_key"].startswith("source:url:")) and row["dedup_key"] != f"source:url:{source_url}":
+                    raise RuntimeError(
+                        f"source URL divergence for {entry_id!r} in {rel}: refusing to retag"
                     )
                 target = ("source", dict(row), src_file)
             else:
                 if entry_type not in VALID_TYPES:
                     raise ValueError(f"invalid entry_type: {entry_type!r}")
-                if not project or not str(project).strip():
+                if project is None or not isinstance(project, str) or project == "":
                     raise ValueError("project is required for memory tags")
-                project = str(project).strip()
+                project = validate_project_key(project)
                 row = self.db.execute(
                     "SELECT * FROM entries WHERE id = ? AND entry_type = ? "
                     "AND project = ?",
@@ -1399,7 +1745,11 @@ class MemoryStore:
                     )
                 rowd = dict(row)
                 target_file = self._resolve_entry_file(
-                    project, entry_type, rowd["dedup_key"], rowd["content"]
+                    project,
+                    entry_type,
+                    rowd["dedup_key"],
+                    rowd["content"],
+                    entry_id=rowd["id"],
                 )
                 target = ("memory", rowd, target_file)
 
@@ -1435,7 +1785,9 @@ class MemoryStore:
                     "(dry_run) and retry with the current revision"
                 )
 
-            vocab_file = self.storage_path / "tag-vocabulary.json"
+            vocab_file = self.storage_path / VOCAB_FILENAME
+            if file_path is not None:
+                _require_regular_file(file_path, "entry markdown")
             vocab_backup = (
                 vocab_file.read_text(encoding="utf-8") if vocab_file.exists() else None
             )
@@ -1447,6 +1799,16 @@ class MemoryStore:
                 if file_path is not None:
                     assert file_text is not None
                     replaced.append((file_path, file_text))
+                    try:
+                        rel = file_path.relative_to(self.storage_path.resolve())
+                    except ValueError as exc:
+                        raise ValueError(
+                            f"path escapes the vault root: {file_path}"
+                        ) from exc
+                    contained_path(
+                        self.storage_path,
+                        *_validated_relpath_parts(rel.as_posix()),
+                    )
                     atomic_write_text(
                         file_path,
                         _replace_frontmatter_tags(file_text, after),
@@ -1536,12 +1898,9 @@ class MemoryStore:
         return [dict(r) for r in rows]
 
     def _regenerate_project_index(self, project: str) -> None:
-        """Regenerate `<project>/index.md` with links to all entries in the project.
-
-        Atomic write: write to `.tmp` then `os.replace`.
-        """
-        proj_dir = self.storage_path / "projects" / project
-        proj_dir.mkdir(parents=True, exist_ok=True)
+        """Regenerate the project's derived index while holding the writer lock."""
+        final_path = _preflight_project_index(self.storage_path, project)
+        proj_dir = final_path.parent
 
         now = datetime.now(timezone.utc).isoformat()
         lines: list[str] = [
@@ -1579,7 +1938,4 @@ class MemoryStore:
             lines.append("")
 
         content = "\n".join(lines).rstrip() + "\n"
-        tmp_path = proj_dir / "index.md.tmp"
-        final_path = proj_dir / "index.md"
-        tmp_path.write_text(content, encoding="utf-8")
-        os.replace(tmp_path, final_path)
+        atomic_write_text(final_path, content)

@@ -6,15 +6,48 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
+import re
 from typing import Any
 
 
-class RegistryValidationError(Exception):
+class RegistryValidationError(ValueError):
     """Raised when the type registry fails validation."""
 
 
 _REQUIRED_KEYS = ("name", "directory", "singular", "tool", "template", "extraction_hint")
 _RESERVED_DIRECTORIES = {"index.md", "log.md", ".obsidian"}
+_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_DRIVE_PREFIX = re.compile(r"^[A-Za-z]:")
+
+
+def validate_directory_segment(value: object, *, label: str = "directory") -> str:
+    """Validate one path segment from the frozen type registry.
+
+    Registry directories are always single vault path segments (they sit below
+    ``projects/<project>/`` or the vault root for sources), so separators,
+    traversal, drive prefixes, control chars (including C0/C1) and surrounding
+    whitespace are rejected. Internal spaces and non-ASCII characters remain
+    valid, matching the project-key contract.
+    """
+    if not isinstance(value, str) or not value:
+        raise RegistryValidationError(f"invalid {label}: must be a non-empty string")
+    if value != value.strip():
+        raise RegistryValidationError(
+            f"invalid {label} {value!r}: surrounding whitespace is not allowed"
+        )
+    if any(ch in value for ch in ("/", "\\")) or value in (".", ".."):
+        raise RegistryValidationError(
+            f"invalid {label} {value!r}: must be one fixed path segment"
+        )
+    if _DRIVE_PREFIX.match(value):
+        raise RegistryValidationError(
+            f"invalid {label} {value!r}: drive prefixes are not allowed"
+        )
+    if _CONTROL_CHARS.search(value):
+        raise RegistryValidationError(
+            f"invalid {label} {value!r}: control characters are not allowed"
+        )
+    return value
 
 
 def _validate_registry(types: list[dict[str, Any]]) -> None:
@@ -25,6 +58,13 @@ def _validate_registry(types: list[dict[str, Any]]) -> None:
             if key not in t:
                 raise RegistryValidationError(
                     f"missing required key {key!r} in type {t.get('name', '<unnamed>')}"
+                )
+        validate_directory_segment(t["directory"])
+        for key in ("singular",):
+            value = t[key]
+            if not isinstance(value, str) or not value or value != value.strip():
+                raise RegistryValidationError(
+                    f"invalid {key} in type {t.get('name', '<unnamed>')!r}"
                 )
 
     # Duplicate name
@@ -70,6 +110,10 @@ def load_type_registry(bundle_root: Path) -> list[dict[str, Any]]:
 
     Returns the list of type dicts. Raises RegistryValidationError on
     validation failure. Uses @lru_cache so the file is read only once.
+    The cache is process-local (no file lock): a registry edit only takes
+    effect after `load_type_registry.cache_clear()` or a process restart.
+    Tests and long-lived processes that switch `MEMORY_PATH` must clear it
+    explicitly; write coordination happens in ``vault_write_lock``, not here.
     """
     import yaml  # lazy import: only needed when loading the registry
 

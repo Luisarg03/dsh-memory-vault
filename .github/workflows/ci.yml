@@ -53,3 +53,19 @@ jobs:
         run: node scripts/release-check.mjs
       - name: Server imports (uv-managed deps)
         run: uv run --directory memory-vault-server python -c "import server; print('server.py imports cleanly')"
+      - name: Python retrieval and storage contracts
+        run: |
+          cd memory-vault-server
+          uv run --locked python test_retrieval_caches.py
+          uv run --locked python test_get_profile.py
+          uv run --locked python test_tags_maintenance.py
+          uv run --locked python test_project_containment.py
+          uv run --locked python test_registry_containment.py
+          uv run --locked python test_rebuild_index.py
+          uv run --locked python benchmarks/bench_retrieval.py --self-test
+          if uv run --locked python benchmarks/bench_retrieval.py --in-place; then
+            echo "The benchmark must not accept in-place operation" >&2
+            exit 1
+          else
+            test "$?" -eq 2
+          fi

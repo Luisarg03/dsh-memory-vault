@@ -253,6 +253,46 @@ def main() -> int:
                 tags=["src-tag"], dry_run=False,
                 expected_revision=dry["revision"])
             assert applied["applied"]
+            # Reindexed raw rename: retaggable through entry_files mapping, but
+            # the file must keep the indexed body and source URL identity.
+            src_file = vault / "raw" / f"{src['id']}.md"
+            renamed = vault / "raw" / "renamed-source.md"
+            src_file.rename(renamed)
+            s.db.execute(
+                "UPDATE entry_files SET relpath = ? WHERE entry_id = ?",
+                ("raw/renamed-source.md", src["id"]),
+            )
+            s.db.commit()
+            try:
+                s.update_memory_tags(
+                    project="   ", entry_type="source", entry_id=src["id"],
+                    tags=["src-tag"],
+                )
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("whitespace project accepted for source")
+            renamed.write_text(
+                renamed.read_text(encoding="utf-8").replace(
+                    "source_url: https://x.test/a",
+                    "source_url: https://x.test/other",
+                ),
+                encoding="utf-8",
+            )
+            try:
+                s.update_memory_tags(project=None, entry_type="source",
+                                     entry_id=src["id"], tags=["src-tag"])
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError("mismatched source URL accepted")
+            renamed.write_text(
+                renamed.read_text(encoding="utf-8").replace(
+                    "source_url: https://x.test/other",
+                    "source_url: https://x.test/a",
+                ),
+                encoding="utf-8",
+            )
             again = s.store_source(url="https://x.test/a", title="T",
                                    description="D", source_kind="link",
                                    tags=["other"])
@@ -423,6 +463,15 @@ def main() -> int:
                 s, {"project": "proj", "entry_type": "fact",
                     "id": r2["id"], "tags": ["python"]}))
             assert um["dry_run"] and um["after"] == ["python"], um
+
+            for handler in (server.handle_search_memory, server.handle_list_tags):
+                for invalid in ([None], "proj"):
+                    try:
+                        handler(s, {"query": "sqlite", "exclude_projects": invalid})
+                    except ValueError as exc:
+                        assert str(exc) == "'exclude_projects' must be a list of strings"
+                    else:
+                        raise AssertionError(f"invalid exclusions accepted: {invalid!r}")
 
         for name, fn in [
             ("alias resolution", t_alias),

@@ -37,6 +37,7 @@ from store import (
     MemoryStore,
     _first_non_heading_line,
     _tags_list,
+    validate_project_key,
 )
 
 # Observability log: append-only JSONL. Path is derived from MEMORY_PATH so the
@@ -79,15 +80,14 @@ def _require(params: dict, key: str) -> str:
     return val
 
 
-def _tags_arg(params: dict) -> list[str] | None:
-    """Validate `tags` as list[str] or None. A bare string would iterate as
-    one-char tags and slip past TAG_RE; reject anything but a list of strings."""
-    tags = params.get("tags")
-    if tags is None:
+def _string_list_arg(params: dict, name: str) -> list[str] | None:
+    """Reject malformed arrays before they reach the store or SQLite."""
+    values = params.get(name)
+    if values is None:
         return None
-    if not isinstance(tags, list) or not all(isinstance(t, str) for t in tags):
-        raise ValueError("'tags' must be a list of strings")
-    return tags
+    if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
+        raise ValueError(f"{name!r} must be a list of strings")
+    return values
 
 
 def _derive_description(content: str) -> str:
@@ -99,13 +99,15 @@ def _derive_description(content: str) -> str:
 
 
 def handle_search_memory(store: MemoryStore, params: dict) -> str:
-    project = params.get("project") or None
+    # Read scoping is fail-closed: only an omitted key means "all projects".
+    # Explicit '', False, 0, [] or whitespace must not widen a scoped query.
+    project = params.get("project")
     entry_type = params.get("entry_type") or None
-    tags = _tags_arg(params) or None
+    tags = _string_list_arg(params, "tags")
     query = params.get("query") or None
     match = params.get("match") or "any"
     max_results = params.get("max_results", 50)
-    exclude_projects = params.get("exclude_projects") or None
+    exclude_projects = _string_list_arg(params, "exclude_projects")
     results = store.search_entries(
         project=project,
         entry_type=entry_type,
@@ -127,8 +129,8 @@ def handle_search_memory(store: MemoryStore, params: dict) -> str:
 
 def handle_list_tags(store: MemoryStore, params: dict) -> str:
     query = params.get("query") or None
-    project = params.get("project") or None
-    exclude_projects = params.get("exclude_projects") or None
+    project = params.get("project")
+    exclude_projects = _string_list_arg(params, "exclude_projects")
     limit = params.get("limit", 20)
     return json.dumps(
         store.list_tags(
@@ -141,12 +143,16 @@ def handle_list_tags(store: MemoryStore, params: dict) -> str:
 
 
 def handle_update_memory_tags(store: MemoryStore, params: dict) -> str:
-    project = params.get("project") or None
+    raw_project = params.get("project")
+    if raw_project is not None and raw_project != "":
+        project = validate_project_key(raw_project)
+    else:
+        project = None
     entry_type = _require(params, "entry_type")
     entry_id = params.get("id") or params.get("entry_id")
     if not entry_id:
         raise ValueError("'id' is required and must not be empty")
-    tags = _tags_arg(params)
+    tags = _string_list_arg(params, "tags")
     dry_run = params.get("dry_run", True)
     if isinstance(dry_run, str):
         dry_run = dry_run.strip().lower() not in ("false", "0", "no")
@@ -173,9 +179,9 @@ def handle_update_memory_tags(store: MemoryStore, params: dict) -> str:
 def _handle_store_typed(
     store: MemoryStore, params: dict, entry_type: str
 ) -> str:
-    project = _require(params, "project")
+    project = validate_project_key(_require(params, "project"))
     content = _require(params, "content")
-    tags = _tags_arg(params) or []
+    tags = _string_list_arg(params, "tags") or []
     description = params.get("description")
     if not description or not str(description).strip():
         description = _derive_description(content)
@@ -212,9 +218,9 @@ def handle_store_convention(store: MemoryStore, params: dict) -> str:
 
 
 def handle_store_profile(store: MemoryStore, params: dict) -> str:
-    project = _require(params, "project")
+    project = validate_project_key(_require(params, "project"))
     content = _require(params, "content")
-    tags = _tags_arg(params) or []
+    tags = _string_list_arg(params, "tags") or []
     entry = store.upsert_profile(project=project, content=content, tags=tags)
     return json.dumps(entry)
 
@@ -227,6 +233,8 @@ def handle_export_memories(store: MemoryStore, params: dict) -> str:
 
 
 def handle_get_profile(store: MemoryStore, params: dict) -> str:
+    # Reads stay permissive so historical profiles under legacy keys remain
+    # retrievable; writes always go through validate_project_key.
     project = _require(params, "project")
     entry_type = params.get("entry_type") or None
     results = store.get_profile(project=project, entry_type=entry_type)
@@ -244,7 +252,7 @@ def handle_store_source(store: MemoryStore, params: dict) -> str:
     title = _require(params, "title")
     description = _require(params, "description")
     source_kind = _require(params, "source_kind")
-    tags = _tags_arg(params) or []
+    tags = _string_list_arg(params, "tags") or []
     content = params.get("content") or None
     supersedes = params.get("supersedes") or None
     result = store.store_source(

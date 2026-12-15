@@ -16,17 +16,15 @@
 //
 // The lock below makes concurrent invocations safe for callers that still do
 // that, and the target dirs are written once per run instead of once per package.
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { SERVER_FILES } from './release-lib.mjs'
 
 // Anchor to the repo root (this script lives in <root>/scripts), not the cwd:
 // `prepare`/`build` may run with a package directory as cwd.
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
 
-const EXCLUDE = /(^|\/)(\.venv|__pycache__|node_modules)(\/|$)/
-
-const SERVER_FILES = ['server.py', 'store.py', 'registry.py', 'cli.py', 'pyproject.toml', 'uv.lock', 'launcher.mjs', 'requirements.txt', 'mcp-servers.json']
 const STARTER_FILES = ['type-registry.yaml', 'tag-vocabulary.json', 'README.md']
 const STARTER_DIRS = ['templates']
 
@@ -44,7 +42,10 @@ const SKILL_REWRITES = {
     [/mcp__memory__/g, 'mcp__memory-server__'],
     [/named `memory`/g, 'named `memory-server`'],
   ],
-  'memory-opencode': [[/mcp__memory__/g, 'memory-server_']],
+  'memory-opencode': [
+    [/mcp__memory__/g, 'memory-server_'],
+    [/named `memory`/g, 'named `memory-server`'],
+  ],
 }
 
 const LOCK = join(ROOT, '.tmp', 'bundle-assets.lock')
@@ -99,9 +100,18 @@ function copySkill(pkgDir, source, skill, rewrites) {
     const before = readFileSync(file, 'utf8')
     const after = rewrites.reduce((text, [from_, to_]) => text.replace(from_, to_), before)
     writeFileSync(file, after)
-    // An unrewritten prefix would produce a tool name that does not exist.
+    // An unrewritten prefix or server name would produce a tool name that
+    // does not exist in that host.
     if (/mcp__memory__/.test(after)) {
       console.error(`bundle-assets: ${file} still references mcp__memory__* after rewriting`)
+      process.exit(1)
+    }
+    if (/named `memory`/.test(after)) {
+      console.error(`bundle-assets: ${file} still says the server is named \`memory\` after rewriting`)
+      process.exit(1)
+    }
+    if (pkgDir.endsWith('memory-opencode') && /mcp__memory-server__|mcp__memory_/.test(after)) {
+      console.error(`bundle-assets: ${file} still references the PI/DSH tool prefix after rewriting`)
       process.exit(1)
     }
   }
@@ -119,21 +129,22 @@ function walk(dir) {
 }
 
 try {
+  const serverSource = join(ROOT, 'memory-vault-server')
+  for (const file of SERVER_FILES) {
+    if (!lstatSync(join(serverSource, file), { throwIfNoEntry: false })?.isFile()) {
+      throw new Error(`bundle-assets: memory-vault-server/${file} is not a regular file`)
+    }
+  }
   for (const pkg of [...DSH_PACKAGES, ...ADAPTER_PACKAGES]) {
     const dir = join(ROOT, 'packages', pkg)
     // npm packs from each package directory and does not include the root license.
     cpSync(join(ROOT, 'LICENSE'), join(dir, 'LICENSE'))
 
-    // vault server (sources only)
+    // Runtime and maintenance only. Historical benchmark output can contain vault-derived names.
     const serverTarget = join(dir, 'server')
     rmSync(serverTarget, { recursive: true, force: true })
-    cpSync(join(ROOT, 'memory-vault-server'), serverTarget, { recursive: true, filter: (s) => !EXCLUDE.test(s) })
-    for (const f of SERVER_FILES) {
-      if (!existsSync(join(serverTarget, f))) {
-        console.error(`bundle-assets: memory-vault-server/${f} missing — aborting`)
-        process.exit(1)
-      }
-    }
+    mkdirSync(serverTarget)
+    for (const file of SERVER_FILES) copyFileSync(join(serverSource, file), join(serverTarget, file))
   }
 
   for (const pkg of DSH_PACKAGES) {

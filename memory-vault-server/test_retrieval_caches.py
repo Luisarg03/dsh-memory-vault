@@ -13,12 +13,15 @@ Run: python3 memory-vault-server/test_retrieval_caches.py
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import shutil
 import sys
 import tempfile
 from pathlib import Path
+from threading import Event
+from unittest.mock import patch
 
 SERVER_DIR = Path(__file__).resolve().parent
 REPO_VAULT = SERVER_DIR.parent / "memory-vault"
@@ -56,6 +59,57 @@ def reference_scan(projects_dir: Path, wanted: set[str]):
     return out
 
 
+def check_concurrent_read(store_mod, reader) -> None:
+    """A WAL reader stays usable during a write and sees both layers after commit."""
+    active, release = Event(), Event()
+    content = "New concurrent reading marker."
+    project = "concurrent"
+
+    def writer():
+        db = store_mod.MemoryStore(reader.storage_path)
+        db.initialize()
+        insert = db._insert_row
+
+        def before_commit(*args, **kwargs):
+            insert(*args, **(kwargs | {"commit": False}))
+            active.set()
+            assert release.wait(10), "reader did not finish while the writer was open"
+            db.db.commit()
+
+        try:
+            with patch.object(db, "_insert_row", side_effect=before_commit):
+                db.upsert_entry("fact", project, content, ["concurrent-read"])
+        finally:
+            db.db.close()
+
+    assert reader.search_entries(project=project) == []
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(writer)
+        try:
+            assert active.wait(10), "writer did not reach its open transaction"
+            assert reader.search_entries(project=project, query="marker") == []
+            assert [e["content"] for e in reader.search_entries(project=project)] == [content]
+        finally:
+            release.set()
+        future.result()
+    assert [e["content"] for e in reader.search_entries(project=project, query="marker")] == [content]
+    assert reader.list_tags(project=project)["tags"][0]["name"] == "concurrent-read"
+
+
+def check_lock_rejects_links(store_mod, parent: Path) -> None:
+    vault = parent / "lock-vault"
+    vault.mkdir()
+    witness = parent / "lock-witness"
+    witness.write_text("untouched", encoding="utf-8")
+    (vault / ".lock").symlink_to(witness)
+    try:
+        with store_mod.vault_write_lock(vault):
+            raise AssertionError("vault writer accepted a linked lock file")
+    except ValueError as exc:
+        assert "regular file" in str(exc), exc
+    assert witness.read_text(encoding="utf-8") == "untouched"
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory() as tmp:
         vault = Path(tmp)
@@ -77,6 +131,7 @@ def main() -> int:
         write_entry(vault, "foo/facts/aa.md", "foo", ["beta"], "2026-10-27T09:00:00", "oldest-a")
         write_entry(vault, "foo/facts/Big.md", "foo", ["alpha", "beta"], "2026-10-27T09:00:00", "oldest-b")
         write_entry(vault, "foo/facts/sub/deep.md", "foo", ["alpha"], "2026-10-27T12:00:00", "deep")
+        write_entry(vault, "foo/facts/aa/facts/child.md", "foo/facts/aa", ["alpha"], "2026-10-27T09:00:00", "nested under a type directory")
         write_entry(vault, "foo/loose.md", "foo", ["alpha"], "2026-10-27T12:00:00", "loose")
         write_entry(vault, "foo/notes/stray.md", "foo", ["alpha"], "2026-10-27T12:00:00", "stray")
 
@@ -86,15 +141,21 @@ def main() -> int:
         ref = reference_scan(projects_dir, wanted)
         got = [(k, str(p)) for k, p in s._iter_project_files(None, None, [])]
         assert got == ref, f"walk mismatch:\n got={got}\n ref={ref}"
-        assert [k for k, _ in got] == ["foo", "foo", "foo", "x/y", "x.y"], got
+        assert [k for k, _ in got] == ["foo", "foo/facts/aa", "foo", "foo", "x/y", "x.y"], got
 
         # ── 2. scoped scan == filter of the full scan, order preserved ───
-        for key in ["foo", "x/y", "x.y", "org", "no-such"]:
+        for key in ["foo", "foo/facts/aa", "x/y", "x.y", "org", "no-such"]:
             ref_k = [x for x in ref if x[0] == key]
             got_k = [(k, str(p)) for k, p in s._iter_project_files(key, None, [])]
             assert got_k == ref_k, f"scoped mismatch for {key}:\n got={got_k}\n ref={ref_k}"
         assert [(k, str(p)) for k, p in s._iter_project_files("foo", "fact", [])] == \
             [x for x in ref if x[0] == "foo"]
+        assert list(s._iter_project_files(None, None, ["foo"])) == [x for x in ref if x[0] != "foo"]
+        with patch.object(os, "scandir", wraps=os.scandir) as scandir:
+            assert list(s._iter_project_files("foo", "fact", [])) == [x for x in ref if x[0] == "foo"]
+        assert [call.args[0] for call in scandir.call_args_list] == [
+            str(projects_dir / "foo"), str(projects_dir / "foo" / "facts")
+        ], "exact project scan descended into unrelated directories"
 
         # Keys that would escape projects/ must select nothing.
         for bad in ["..", "../evil", "/etc", "foo/../../bar"]:
@@ -104,7 +165,7 @@ def main() -> int:
         ids = [e["id"] for e in s.search_entries(project="foo")]
         assert ids == ["zz", "Big", "aa"], ids
         ids_all = [e["id"] for e in s.search_entries(project=None)]
-        assert ids_all == ["zz", "nested", "dotted", "Big", "aa"], ids_all
+        assert ids_all == ["zz", "nested", "dotted", "Big", "child", "aa"], ids_all
 
         # ── 4. parse cache: copies out, invalidates on change ────────────
         p = projects_dir / "foo" / "facts" / "zz.md"
@@ -127,6 +188,15 @@ def main() -> int:
         os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns + 1))
         assert store_mod._parse_okf_file(p)["content"] == "edit-2", "utime invalidation failed"
 
+        # Same-size, same-mtime replacement must invalidate via identity/ctime.
+        text = p.read_text(encoding="utf-8")
+        replacement = text.replace("edit-2", "edit-3")
+        tmp_p = p.with_name("zz.replacement")
+        tmp_p.write_text(replacement, encoding="utf-8")
+        os.utime(tmp_p, ns=(st.st_atime_ns, st.st_mtime_ns + 1))
+        os.replace(tmp_p, p)
+        assert store_mod._parse_okf_file(p)["content"] == "edit-3", "identity invalidation failed"
+
         p.unlink()
         assert store_mod._parse_okf_file(p) is None, "deleted file must parse to None"
 
@@ -145,6 +215,18 @@ def main() -> int:
         # An alias added afterwards must be picked up (mtime invalidation).
         set_vocab({"canonical": {"release": {"aliases": ["rel", "r2"], "description": ""}}})
         canon, new = s._normalize_for_query(["r2"])
+        assert canon == ["release"] and new == [], (canon, new)
+
+        # Same-size, same-mtime replacement of the vocabulary must invalidate.
+        replacement_vocab = {
+            "canonical": {"release": {"aliases": ["rel", "r3"], "description": ""}}
+        }
+        tmp_v = vpath.with_name("tag-vocabulary.replacement")
+        tmp_v.write_text(json.dumps(replacement_vocab), encoding="utf-8")
+        st_v = vpath.stat()
+        os.utime(tmp_v, ns=(st_v.st_atime_ns, st_v.st_mtime_ns + 1))
+        os.replace(tmp_v, vpath)
+        canon, new = s._normalize_for_query(["r3"])
         assert canon == ["release"] and new == [], (canon, new)
 
         # Missing vocabulary caches as empty but keeps working.
@@ -186,6 +268,15 @@ def main() -> int:
         counted = {t["name"]: t["count"] for t in s.list_tags(project="foo")["tags"]}
         assert counted == {"alpha": 1, "beta": 1, "gamma": 1}, counted
 
+        # Shared tag arrays still count once per tag per file, not once per array.
+        write_entry(vault, "foo/facts/duplicates-a.md", "foo", ["alpha", "alpha"], "2026-10-27T09:00:00", "one")
+        write_entry(vault, "foo/facts/duplicates-b.md", "foo", ["alpha", "alpha"], "2026-10-27T09:00:00", "two")
+        counted = {t["name"]: t["count"] for t in s.list_tags(project="foo")["tags"]}
+        assert counted == {"alpha": 3, "beta": 1, "gamma": 1}, counted
+
+        check_concurrent_read(store_mod, s)
+        if os.name == "posix":
+            check_lock_rejects_links(store_mod, vault)
         s._db.close()
 
     print("ok: scoped walks and retrieval caches match the source of truth")
