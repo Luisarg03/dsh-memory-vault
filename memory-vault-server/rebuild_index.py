@@ -1,244 +1,327 @@
-"""Rebuild the SQLite FTS5 index from the OKF Markdown bundle (index-only).
+"""Reconcile the derived SQLite index with OKF files, preserving row identity.
 
-Walks `projects/<project>/<type>/*.md` (nested projects included) and
-`raw/*.md`, parses each file and inserts rows directly into SQLite. Markdown
-stays the source of truth: this script never rewrites .md files (upsert_entry's
-write path would duplicate them with today's date on a fresh DB).
-
-Idempotent: new row ids derive from file paths, dedup keys from content
-(sources: ``source_url`` — never the path), so re-running converges.
-Re-runs preserve existing row ids and refresh content/tags/metadata in place;
-DB-only profile rows are left untouched (never deleted, never rewritten).
-
-Idempotent: row ids derive from file paths, dedup keys from content, so
-re-running converges. Run after importing a bundle into a new vault dir
-(memory.db* may be deleted first; the script also works on a populated DB):
-
-    uv run --directory memory-vault-server python rebuild_index.py \
-        --memory-path /path/to/vault
+Stop writers and make a verified backup before running against an existing vault.
+The rebuild never deletes rows or rewrites entry Markdown.
 """
-
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
 import os
+import re
+import sqlite3
 import sys
+from collections import defaultdict
+from dataclasses import dataclass
 from pathlib import Path
+from uuid import UUID
 
-_store_mod = None  # set in main() once MEMORY_PATH points at the target bundle
-
-
-def _json_dumps(tags) -> str:
-    return json.dumps(list(tags), ensure_ascii=False)
+_store_mod = None  # Lazy import: the registry is selected once by MEMORY_PATH.
 
 
-def _id_for(relpath: Path) -> str:
-    """Stable row id derived from the file path (idempotent re-runs)."""
-    digest = hashlib.sha1(str(relpath).encode()).hexdigest()[:24]
-    return f"rebuild-{digest}"
+@dataclass(frozen=True)
+class FileEntry:
+    path: Path
+    rel: str
+    project: str
+    kind: str
+    parsed: dict
+    dedup: str
+    path_id: str
+
+    @property
+    def scope(self) -> tuple[str, str]:
+        return self.project, self.kind
 
 
-def _collect(memory_path: Path):
-    """Walk the bundle -> (entries, errors); entries are
-    (singular, project, relpath, parsed) tuples, DB-only types skipped."""
-    entries: list[tuple[str, str, Path, dict]] = []
-    errors: list[str] = []
-    dir_to_singular = _store_mod._DIR_TO_SINGULAR
-    parse = _store_mod._parse_okf_file
+def _path_id(rel: str) -> str:
+    # The old rebuild hashed str(Path), which uses the host's separator.
+    return "rebuild-" + hashlib.sha1(str(Path(rel)).encode()).hexdigest()[:24]
 
-    def handle(path: Path, parsed: dict | None, default_project: str, singular: str):
+
+def _collect(store, mod) -> list[FileEntry]:
+    vault = store.storage_path
+    projects = mod.contained_path(vault, "projects")
+    raw = mod.contained_path(vault, "raw")
+    for path in (projects, raw):
+        if path.exists() and not path.is_dir():
+            raise ValueError(f"not a directory: {path}")
+    entries = []
+
+    def add(path: Path, project: str, kind: str) -> None:
+        rel = mod.file_relpath_for(vault, path)
+        parsed = mod._parse_okf_file(path)
         if parsed is None:
-            errors.append(f"unparseable: {path.relative_to(memory_path)}")
-            return
-        # Defensive: trust the directory, not the parsed label.
-        parsed["entry_type"] = singular
-        parsed["project"] = parsed.get("project") or default_project
-        entries.append((singular, parsed["project"], path.relative_to(memory_path), parsed))
+            raise ValueError(f"unparseable entry: {rel}")
+        is_source = kind == "source"
+        url = parsed.get("source_url")
+        if is_source and url is not None and not isinstance(url, str):
+            raise ValueError(f"invalid Source URL: {rel}")
+        if is_source:
+            dedup = f"source:url:{url}" if url else _path_id(rel)
+        else:
+            dedup = store._make_dedup_key(kind, project, parsed["content"])
+        entries.append(FileEntry(path, rel, project, kind, parsed, dedup,
+                                 path.stem if is_source else _path_id(rel)))
 
-    projects_dir = memory_path / "projects"
-    if projects_dir.is_dir():
-        # Projects may nest (e.g. `@deepseek-ai/dsh-root`): any directory whose
-        # name is a type dir is indexed; its project is the dir path below
-        # `projects/`, joined with "/".
-        def scan(prefix: Path, project: str):
-            for d in sorted(child for child in prefix.iterdir() if child.is_dir()):
-                singular = dir_to_singular.get(d.name)
-                if singular is None:
-                    if d.name != ".obsidian":
-                        scan(d, f"{project}/{d.name}" if project else d.name)
-                    continue
-                if singular == "profile":
-                    continue
-                for f in sorted(d.glob("*.md")):
-                    if f.name == "index.md":
-                        continue
-                    handle(f, parse(f), project, singular)
+    # Use the same exact project/tree semantics as retrieval (metadata cannot
+    # move an entry). Profiles exist only in the DB.
+    for project, filename in store._iter_project_files(None, None, []):
+        path = Path(filename)
+        kind = mod._DIR_TO_SINGULAR[path.parent.name]
+        if path.parent.name in mod._type_order:
+            add(path, mod.validate_project_key(project), kind)
+    if raw.is_dir():
+        for path in sorted(raw.glob("*.md")):
+            if path.name != "index.md":
+                mod._require_regular_file(path, "Source Markdown")
+                add(path, "", "source")
+    return entries
 
-        for proj_dir in sorted(p for p in projects_dir.iterdir() if p.is_dir()):
-            scan(proj_dir, proj_dir.name)
 
-    raw_dir = memory_path / "raw"
-    if raw_dir.is_dir():
-        for f in sorted(raw_dir.glob("*.md")):
-            handle(f, parse(f), "", "source")
+def _legacy_match(entry: FileEntry, row: sqlite3.Row, mod) -> bool:
+    """An old MCP UUID has neither a path map nor a path-derived id."""
+    stamp = row["created_at"]
+    if not stamp or entry.parsed["created_at"] != stamp:
+        return False
+    try:
+        if UUID(row["id"]).version != 4:
+            return False
+    except ValueError:
+        return False
+    # Recreate the original writer filename from the original (DB) body.
+    # A file whose writer used a description instead is not provable from DB.
+    title = row["content"].split("\n", 1)[0][:80].strip()
+    if not title:
+        return False
+    stem = mod._slug(title)
+    if entry.path.parent.name != "facts":
+        stem = f"{stamp[:10]}-{stem}"
+    return re.fullmatch(re.escape(stem) + r"(?:-[2-9]|-[1-9][0-9]+)?", entry.path.stem) is not None
 
-    return entries, errors
+
+def _file_body(content: str) -> str:
+    return "\n".join(content.splitlines()).strip()
+
+
+def _plan(store, mod, files: list[FileEntry]):
+    db = store.db
+    vault = store.storage_path
+    rows = {r["id"]: r for r in db.execute("SELECT * FROM entries")}
+    by_key = {r["dedup_key"]: r["id"] for r in rows.values()}
+    mapped = dict(db.execute("SELECT entry_id, relpath FROM entry_files"))
+    by_path = {path: entry_id for entry_id, path in mapped.items()}
+    existing_paths = set()
+    for entry_id, rel in mapped.items():
+        parts = mod._validated_relpath_parts(rel)
+        row = rows.get(entry_id)
+        if row is None or row["entry_type"] == "profile":
+            raise ValueError(f"invalid mapping: {entry_id} -> {rel}")
+        if row["entry_type"] == "source":
+            prefix = ("raw",)
+        else:
+            project = mod.validate_project_key(row["project"])
+            prefix = ("projects", *project.split("/"), mod._TYPE_DIR_MAP[row["entry_type"]])
+        if parts[:-1] != prefix or not parts[-1].endswith(".md"):
+            raise ValueError(f"mapping outside entry scope: {entry_id} -> {rel}")
+        path = mod.contained_path(vault, *parts)
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            continue
+        mod._require_regular_file(path, "mapped Markdown")
+        existing_paths.add(rel)
+    file_paths = {entry.rel for entry in files}
+    skipped = existing_paths - file_paths
+    if skipped:
+        raise ValueError(f"mapped Markdown not scanned: {', '.join(sorted(skipped))}")
+
+    planned: list[tuple[FileEntry, sqlite3.Row | None]] = []
+    pending: set[str] = set()
+    claimed: dict[str, str] = {}
+    seen_keys: dict[str, str] = {}
+
+    def claim(f: FileEntry, entry_id: str, row: sqlite3.Row | None) -> None:
+        other = claimed.get(entry_id)
+        if other is not None:
+            raise ValueError(f"{f.rel} and {other} claim {entry_id}")
+        if row is not None:
+            if (row["project"], row["entry_type"]) != f.scope:
+                raise ValueError(f"scope conflict: {f.rel} vs {entry_id}")
+            old_rel = mapped.get(entry_id)
+            if old_rel and old_rel != f.rel and (
+                old_rel in existing_paths or row["dedup_key"] != f.dedup
+            ):
+                raise ValueError(f"ambiguous rename: {entry_id}: {old_rel} -> {f.rel}")
+            if f.kind == "source":
+                if row["dedup_key"] != f.dedup or _file_body(row["content"]) != f.parsed["content"]:
+                    raise ValueError(f"immutable Source conflict: {entry_id} -> {f.rel}")
+        claimed[entry_id] = f.rel
+        planned.append((f, row))
+
+    for f in files:
+        other = seen_keys.get(f.dedup)
+        if other is not None:
+            raise ValueError(f"duplicate content or Source URL: {other} and {f.rel}")
+        seen_keys[f.dedup] = f.rel
+        # A second identity anywhere in these matches is an existing conflict,
+        # not permission to overwrite the lower-priority row.
+        matches = {i for i in (by_path.get(f.rel), f.path_id if f.path_id in rows else None,
+                               by_key.get(f.dedup)) if i is not None}
+        if len(matches) > 1:
+            raise ValueError(f"conflicting identities for {f.rel}: {', '.join(sorted(matches))}")
+        if matches:
+            entry_id = matches.pop()
+            claim(f, entry_id, rows[entry_id])
+        else:
+            pending.add(f.rel)
+
+    # Evaluate legacy candidates only after matching all exact paths and bodies.
+    # Unmatched rows in the same scope may be older versions of a candidate.
+    unmatched = defaultdict(list)
+    for entry_id, row in rows.items():
+        if entry_id not in claimed and row["entry_type"] != "profile":
+            unmatched[row["project"], row["entry_type"]].append(row)
+    fresh = []
+    for f in files:
+        candidates = unmatched[f.scope]
+        legacy = [r for r in candidates if r["id"] not in mapped and f.kind != "source"
+                  and _legacy_match(f, r, mod)]
+        if len(legacy) > 1:
+            raise ValueError(f"ambiguous legacy file {f.rel}: " + ", ".join(r["id"] for r in legacy))
+        if f.rel not in pending:
+            if legacy:
+                raise ValueError(f"pre-existing duplicate for {f.rel}: legacy {legacy[0]['id']} and indexed row")
+            continue
+        if legacy:
+            claim(f, legacy[0]["id"], legacy[0])
+        else:
+            fresh.append(f)
+    orphan_bodies = defaultdict(list)
+    orphan_names = defaultdict(list)
+    for group in unmatched.values():
+        for row in group:
+            entry_id = row["id"]
+            if entry_id in claimed or row["entry_type"] == "source":
+                continue
+            stamp = row["created_at"]
+            orphan_bodies[stamp, _file_body(row["content"])].append(entry_id)
+            if entry_id in mapped:
+                orphan_names[stamp, Path(mapped[entry_id]).name].append(entry_id)
+    for f in fresh:
+        ambiguous = [r["id"] for r in unmatched[f.scope] if r["id"] not in claimed]
+        if ambiguous:
+            raise ValueError(f"unmatched rows for {f.rel}: {', '.join(ambiguous)}")
+        if f.kind != "source":
+            stamp = f.parsed["created_at"]
+            moved = set(orphan_bodies.get((stamp, f.parsed["content"]), ()))
+            moved.update(orphan_names.get((stamp, f.path.name), ()))
+            if moved:
+                raise ValueError(f"possible move across project/type scopes: {f.rel} vs {', '.join(sorted(moved))}")
+        claim(f, f.path_id, None)
+    warnings = [f"orphan row left unchanged: {r['id']} ({mapped.get(r['id'], r['project'])})"
+                for group in unmatched.values() for r in group if r["id"] not in claimed]
+    return planned, warnings
+
+
+def _apply(store, mod, planned, vocab) -> tuple[int, int, list[str]]:
+    inserted, updated = 0, 0
+    warnings = []
+    for f, row in planned:
+        e = f.parsed
+        tags = mod._tags_list(e["tags"])
+        try:
+            tags, _ = mod.normalize_tags(tags, vocab, register=True)
+        except mod.VocabularyError as exc:
+            warnings.append(f"invalid tags kept in {f.rel}: {exc}")
+        tags_json = json.dumps(tags, ensure_ascii=False)
+        if row is None:
+            store._insert_row(f.path_id, f.kind, f.project, e["content"], tags_json,
+                              e["confidence"], e["openspec_change_id"], f.dedup,
+                              e["created_at"], e["updated_at"], relpath=f.rel, commit=False)
+            inserted += 1
+        else:
+            if f.kind == "source":
+                # Never reconstruct Source content or identity from Markdown.
+                if mod._tags_list(row["tags"]) != tags:
+                    store.db.execute("UPDATE entries SET tags = ? WHERE id = ?", (tags_json, row["id"]))
+            else:
+                before = (row["content"], row["tags"], row["confidence"], row["openspec_change_id"], row["dedup_key"])
+                after = (e["content"], tags_json, e["confidence"], e["openspec_change_id"], f.dedup)
+                if before != after:
+                    store.db.execute(
+                        "UPDATE entries SET content=?, tags=?, confidence=?, openspec_change_id=?, dedup_key=?, updated_at=? WHERE id=?",
+                        (*after, e["updated_at"], row["id"]),
+                    )
+            if mod.entry_file_relpath(store.db, row["id"]) != f.rel:
+                mod.set_entry_file(store.db, row["id"], f.rel)
+            updated += 1
+    return inserted, updated, warnings
 
 
 def rebuild(memory_path: Path) -> tuple[int, int, list[str]]:
-    """Sync the bundle into the index -> (inserted, updated, errors).
-
-    Existing rows (matched by dedup key) keep their ids; content, tags and
-    metadata are refreshed from the files. Sources match by ``source_url``,
-    never by path. Profile rows have no files and are preserved untouched.
-    File tags are validated through the vocabulary authority (valid new tags
-    registered, historical invalids kept and reported).
-    """
-    store = _store_mod.MemoryStore(storage_path=memory_path)
-    store.initialize()
-
-    entries, errors = _collect(memory_path)
-    if not entries:
-        print("No entries found in bundle; nothing to do.", file=sys.stderr)
-        return 0, 0, errors
-
-    vocab = _store_mod.load_vocabulary(memory_path)
-    vocab_new: list[str] = []
-    n_inserted = n_updated = 0
-
-    def _refresh(where_col: str, where_val: str, new_dedup: bool) -> None:
-        # Preserve the id; refresh content/tags/metadata in place.
-        sets = ["content = ?", "tags = ?", "confidence = ?"]
-        params: list = [e["content"], _json_dumps(canon), float(e["confidence"] or 1.0)]
-        if new_dedup:
-            sets.append("dedup_key = ?")
-            params.append(dedup_key)
-        sets += ["openspec_change_id = ?", "updated_at = ?"]
-        params += [e["openspec_change_id"], e["updated_at"]]
-        store.db.execute(
-            f"UPDATE entries SET {', '.join(sets)} WHERE {where_col} = ?",
-            (*params, where_val),
-        )
-        store.db.commit()
-
-    for singular, project, relpath, e in entries:
-        try:
-            if singular == "source":
-                url = (e.get("source_url") or "").strip()
-                dedup_key = f"source:url:{url}" if url else _id_for(relpath)
-                row_id = Path(relpath).stem
-            else:
-                dedup_key = store._make_dedup_key(singular, project, e["content"])
-                row_id = _id_for(relpath)
-            file_tags = _store_mod._tags_list(e.get("tags"))
+    """Reconcile in one transaction. Counts include already-matched files."""
+    mod = _store_mod or __import__("store")
+    store = mod.MemoryStore(Path(memory_path))
+    errors: list[str] = []
+    try:
+        with mod.vault_write_lock(store.storage_path):
+            store.initialize()
+            vault = store.storage_path
+            vocab_path = vault / mod.VOCAB_FILENAME
+            mod._require_regular_file(vocab_path, "tag vocabulary")
+            original = vocab_path.read_bytes() if vocab_path.exists() else None
+            vocab = mod.load_vocabulary(vault)
+            original_canon = set(vocab["canonical"])
+            vocab_written = False
             try:
-                canon, new = _store_mod.normalize_tags(
-                    file_tags, vocab, register=True
-                )
-                vocab_new = _store_mod.stable_union(vocab_new, new)
-            except _store_mod.VocabularyError as exc:
-                # Historical invalid tags: keep the file's tags verbatim,
-                # refresh everything else, report the row.
-                canon = file_tags
-                errors.append(f"invalid tags kept: {project}/{relpath}: {exc}")
-            existing = store.db.execute(
-                "SELECT * FROM entries WHERE dedup_key = ?", (dedup_key,)
-            ).fetchone()
-            if existing:
-                _refresh("dedup_key", dedup_key, new_dedup=False)
-                n_updated += 1
-                continue
-            clash = store.db.execute(
-                "SELECT dedup_key FROM entries WHERE id = ?", (row_id,)
-            ).fetchone()
-            if clash:
-                # Body edited: the content-derived dedup key changed and the
-                # lookup above missed. Refresh the path-id row in place —
-                # refusing would leave the index stale forever.
-                _refresh("id", row_id, new_dedup=True)
-                n_updated += 1
-                continue
-            store._insert_row(
-                row_id,
-                singular,
-                project,
-                e["content"],
-                _json_dumps(canon),
-                float(e["confidence"] or 1.0),
-                e["openspec_change_id"],
-                dedup_key,
-                e["created_at"],
-                e["updated_at"],
-            )
-            n_inserted += 1
-        except Exception as exc:  # noqa: BLE001 — one bad file must not stop the rebuild
-            errors.append(f"failed: {project}/{relpath}: {exc}")
-    if vocab_new:
-        with _store_mod.vault_write_lock(memory_path):
-            _store_mod.save_vocabulary(memory_path, vocab)
-    return n_inserted, n_updated, errors
-
-
-def regen_missing_indexes(memory_path: Path, store) -> int:
-    """Regenerate `<project>/index.md` only where it is missing (nested too)."""
-    projects_dir = memory_path / "projects"
-    if not projects_dir.is_dir():
-        return 0
-    n = 0
-
-    def scan(prefix: Path):
-        nonlocal n
-        for d in sorted(child for child in prefix.iterdir() if child.is_dir()):
-            if d.name in _store_mod._DIR_TO_SINGULAR or d.name == ".obsidian":
-                continue  # type dir or editor cache — not a project
-            if not (d / "index.md").exists():
-                project = str(d.relative_to(projects_dir)).replace(os.sep, "/")
-                store._regenerate_project_index(project)
-                n += 1
-            scan(d)
-
-    for proj_dir in sorted(p for p in projects_dir.iterdir() if p.is_dir()):
-        if not (proj_dir / "index.md").exists():
-            store._regenerate_project_index(proj_dir.name)
-            n += 1
-        scan(proj_dir)
-    return n
+                with store.db:
+                    store.db.execute("BEGIN IMMEDIATE")
+                    files = _collect(store, mod)
+                    planned, warnings = _plan(store, mod, files)
+                    projects = sorted({f.project for f in files if f.project})
+                    indexes = [(p, mod._preflight_project_index(vault, p)) for p in projects]
+                    inserted, updated, tag_warnings = _apply(store, mod, planned, vocab)
+                    if set(vocab["canonical"]) != original_canon:
+                        mod.save_vocabulary(vault, vocab)
+                        vocab_written = True
+            except BaseException:
+                if vocab_written:
+                    try:
+                        if original is None:
+                            vocab_path.unlink()
+                        else:
+                            mod.atomic_write_text(vocab_path, original.decode("utf-8"))
+                    except OSError as exc:
+                        errors.append(f"failed to restore tag vocabulary: {exc}")
+                raise
+            for project, index in indexes:
+                try:
+                    if not index.exists():
+                        store._regenerate_project_index(project)
+                except (OSError, ValueError) as exc:
+                    errors.append(f"index committed; could not generate index.md for {project}: {exc}")
+            return inserted, updated, [*warnings, *tag_warnings, *errors]
+    except (OSError, RuntimeError, ValueError, sqlite3.Error, mod.VocabularyError) as exc:
+        return 0, 0, [str(exc), *errors]
+    finally:
+        if store._db is not None:
+            store.db.close()
 
 
 def main(argv: list[str] | None = None) -> int:
-    global _store_mod
-    parser = argparse.ArgumentParser(description="Rebuild SQLite index from OKF bundle")
-    parser.add_argument(
-        "--memory-path",
-        default=None,
-        help="OKF bundle directory (default: $MEMORY_PATH, else ~/.memories)",
-    )
-    args = parser.parse_args(argv)
-
-    # store.py builds its type maps from MEMORY_PATH at import time — point it
-    # at the target bundle before importing.
-    if args.memory_path:
-        os.environ["MEMORY_PATH"] = str(Path(args.memory_path).resolve())
-    import store as _store_mod
-    from cli import get_memory_path
-
-    memory_path = get_memory_path().resolve()
-    if not memory_path.is_dir():
-        print(f"error: {memory_path} is not a directory", file=sys.stderr)
-        return 2
-
-    print(f"Rebuilding index from {memory_path} ...")
-    n_ins, n_upd, errors = rebuild(memory_path)
-    store = _store_mod.MemoryStore(storage_path=memory_path)
-    store.initialize()
-    n_index = regen_missing_indexes(memory_path, store)
-    print(f"Inserted: {n_ins}, already-indexed: {n_upd}, index.md regenerated: {n_index}")
-    for err in errors:
-        print(f"  {err}", file=sys.stderr)
-    print(f"Errors: {len(errors)}")
-    return 0 if not errors else 1
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--memory-path", type=Path, required=True, help="explicit absolute vault directory")
+    target = parser.parse_args(argv).memory_path
+    if not target.is_absolute() or target.is_symlink() or not target.is_dir():
+        parser.error("--memory-path must be an existing absolute non-symlink directory")
+    os.environ["MEMORY_PATH"] = str(target.resolve())
+    inserted, updated, errors = rebuild(target)
+    for error in errors:
+        print(error, file=sys.stderr)
+    print(f"Inserted: {inserted}, already-indexed: {updated}, diagnostics: {len(errors)}")
+    return 1 if errors else 0
 
 
 if __name__ == "__main__":

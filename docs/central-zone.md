@@ -52,13 +52,8 @@ adaptadores npm no dependen de rutas de máquina (el server va dentro del paquet
 3. Unión no destructiva por fuente, en orden de frescura:
    `rsync -a --ignore-existing <vault>/projects/ ~/.memories/projects/` (idem `raw/`); `log.md` solo de la fuente más fresca; excluir `memory.db* logs/ tool-calls.log index.md _CLAUDE.md CRITICAL_FACTS.md`.
 4. `git init` + `.gitignore` (`memory.db*`, `logs/`, `tool-calls.log`) + commit.
-5. Índice: borrar `memory.db*` y:
-   ```sh
-   uv run --directory dsh-memory-vault/memory-vault-server python rebuild_index.py --memory-path ~/.memories
-   ```
-   (`rebuild_index.py`: inserta filas directas, nunca reescribe `.md`;
-   idempotente; colapsa duplicados por dedup; regenera `index.md` faltantes.)
-6. DB-only (`profile` rows no viven en `.md`): migrar aparte
+5. Reconstruir el índice siguiendo el procedimiento de abajo. No borrar la DB.
+6. Si se están uniendo vaults distintos, migrar aparte los perfiles (no viven en `.md`):
    (`SELECT project,content,tags FROM entries WHERE entry_type='profile'` del
    vault viejo → `upsert_profile`), priorizando la fuente más fresca.
 7. Smoke: JSON-RPC stdio (patrón del README del repo) `ping` + `search_memory`.
@@ -67,9 +62,35 @@ adaptadores npm no dependen de rutas de máquina (el server va dentro del paquet
 `.md` sueltos fuera de dirs de tipo (ej. `projects/<p>/foo.md`) no se
 indexan — el server tampoco los escribiría.
 
+## Reindexado con copia verificable
+
+No borres `memory.db` ni sus archivos auxiliares: los perfiles solo existen en
+SQLite. Cerrá **todos** los escritores (incluidos DSH, PI y OpenCode). Desde el
+checkout, elegí dos directorios vacíos y externos al vault:
+
+```sh
+cd memory-vault-server
+backup=/ruta/absoluta/backup
+ensayo=/ruta/absoluta/ensayo
+uv run --locked python vault_ops.py backup --vault "$HOME/.memories" --dest "$backup" --ack-writers-stopped
+uv run --locked python vault_ops.py restore --snapshot "$backup" --vault "$ensayo" --ack-writers-stopped
+uv run --locked python rebuild_index.py --memory-path "$ensayo"
+```
+
+Revisá que la restauración confirme hashes, filas e integridad y que el ensayo
+no reporte conflictos. El reindexado guarda la relación ID–ruta en `entry_files`
+sin reescribir memorias Markdown. Ante identidades ambiguas reporta las filas y
+las rutas en vez de fusionarlas o borrarlas. Conserva perfiles y el contenido de
+las fuentes ya registradas. Solo después de revisar el ensayo, repetí el
+reindexado sobre el destino elegido, con los escritores aún detenidos. Un cambio
+de registro de tipos requiere reiniciar los procesos para que todos usen el mismo
+mapa.
+
 ## Rollback
 
-- Vault: `git -C ~/.memories reset --hard` o restaurar tar de backups.
+- Vault: restaurar el backup verificado en un directorio limpio. Con los escritores
+  detenidos, revisar la restauración antes de apuntar los clientes a esa copia. Un
+  reset de Git no restaura SQLite ni los perfiles.
 - DSH: revivir patch anterior (`~/.dsh/profiles/web/cordis.patch.yml`).
 - opencode: revivir `mcp.memory-server` anterior en `opencode.json`.
 

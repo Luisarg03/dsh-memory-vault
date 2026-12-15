@@ -1,6 +1,6 @@
 {
   "name": "@luisarg/memory-opencode",
-  "version": "0.3.2",
+  "version": "0.4.0",
   "type": "module",
   "description": "opencode plugin: registers the memory vault MCP server and its skills",
   "license": "MIT",

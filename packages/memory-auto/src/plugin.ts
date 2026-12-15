@@ -1,17 +1,3 @@
-/**
- * Harness wiring for `memory-auto`. Registers exactly these hooks:
- *
- *   - `session/created`        track the session's original project directory
- *   - `session/disposed`       digest the transcript
- *   - `agent/status` (idle)    auto-capture gate
- *   - `session/event`          activity tracking; `tool/call` with a
- *                              `git commit` command and `compaction/start`
- *                              queue checkpoints
- *   - `agent/pre-step`         deliver the queued checkpoint to the agent
- *   - `ctx.effect` dispose     batch-digest sessions still pending
- *
- * Checkpoints prompt the agent; digests extract and store entries directly.
- */
 import { cpSync, existsSync, mkdirSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
@@ -19,20 +5,12 @@ import { fileURLToPath } from 'node:url'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-compaction'
+import { SessionLogOffset, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { extractTextContent } from '@deepseek-ai/dsh-llm/message'
 import Schema from '@deepseek-ai/schemastery'
-import {
-  createSessionState,
-  resolveProjectKey,
-  idleCheckpoint,
-  compactingCheckpoint,
-  isGitCommit,
-  buildCommitCheckpointPrompt,
-  defaultVaultPath,
-  type SessionState,
-} from './pure.js'
-import { digestSessionDSM, transcriptOfDSM, type DigestConfig } from './digest.js'
+import { buildCommitCheckpointPrompt, buildCheckpointPrompt, defaultVaultPath, isGitCommit, resolveProjectKey } from './pure.js'
+import { digestSessionDSM, transcriptOfDSM } from './digest.js'
 import { skillsProvider } from './skills.js'
 
 export const name = 'memory-auto'
@@ -57,268 +35,255 @@ export const Config: Schema<Config> = Schema.object({
   enabled: Schema.boolean().default(true),
 })
 
-/** Requires the harness LLM service: extraction runs in-process via ctx.llm. */
 export const inject = ['llm']
-
-/**
- * Resolve the harness home the same way the harness does (`$DSH_HOME`, or
- * `~/.dsh`). Paths must never depend on the launch cwd: DSH does not chdir.
- */
-function dshHome(): string {
-  const env = process.env.DSH_HOME?.trim()
-  return env && env.length > 0 ? env : join(homedir(), '.dsh')
-}
-
-/** Absolute paths stay; empty/relative values resolve under the harness home. */
-function resolveUnderHome(value: string, fallbackSegment: string): string {
-  const v = value.trim()
-  if (v.length === 0) return join(dshHome(), fallbackSegment)
-  return isAbsolute(v) ? v : join(dshHome(), v)
-}
-
+const UNLOAD_DRAIN_MS = 4_000 // DSH force-exits the process at 5s.
 const packageRoot = dirname(dirname(fileURLToPath(import.meta.url)))
 
-/** Copy the bundled dir into `target` when `key` is missing there (user data). */
-function ensure(target: string, bundled: string, key: string): boolean {
-  if (existsSync(join(target, key))) return false
-  if (!existsSync(bundled)) return false
-  mkdirSync(target, { recursive: true })
-  cpSync(bundled, target, { recursive: true })
-  return true
+interface SessionEntry {
+  session: Session
+  cwd: string | undefined
+  cursor: SessionLogOffset
+  prefix: SessionLogOffset
+  history?: Promise<boolean>
+  key?: string
+  paused: boolean
+  activity: string[]
+  checkpoint?: 'commit' | 'compaction'
+  idleDone: boolean
+  controller?: AbortController
+  running?: Promise<void>
+}
+
+function resolveServerDir(value: string): string {
+  const dir = value.trim() || 'memory-vault-server'
+  return isAbsolute(dir) ? dir : join(process.env.DSH_HOME?.trim() || join(homedir(), '.dsh'), dir)
+}
+
+/** Configured directories are trusted; never install on top of the bundle itself. */
+function copyBundle(memoryPath: string, serverDir: string): void {
+  const bundledServer = join(packageRoot, 'server')
+  if (existsSync(join(bundledServer, 'server.py')) && resolve(bundledServer) !== resolve(serverDir)) {
+    mkdirSync(serverDir, { recursive: true })
+    cpSync(bundledServer, serverDir, { recursive: true, force: true })
+  }
+  const starter = join(packageRoot, 'vault')
+  if (!existsSync(join(memoryPath, 'type-registry.yaml')) && existsSync(starter)) {
+    mkdirSync(memoryPath, { recursive: true })
+    cpSync(starter, memoryPath, { recursive: true })
+  }
 }
 
 function toolCommand(raw: string): string | undefined {
   try {
     const args: unknown = JSON.parse(raw)
-    if (args && typeof args === 'object' && 'command' in args && typeof args.command === 'string') {
-      return args.command
-    }
+    if (args && typeof args === 'object' && 'command' in args && typeof args.command === 'string') return args.command
   } catch {
-    // A tool/call event can precede validation and contain malformed JSON.
+    // Malformed events can precede schema validation by the harness.
+  }
+  return undefined
+}
+
+function workspaceChange(event: SessionEvent): { cwd?: unknown; host?: unknown } | undefined {
+  // The working-directory service provides this extensible SessionEvent type.
+  return (event as { type: string }).type === 'workspace-root/change'
+    ? ((event as { data?: { cwd?: unknown; host?: unknown } }).data ?? {})
+    : undefined
+}
+
+function track(entry: SessionEntry, line: string): void {
+  const short = line.slice(0, 80)
+  if (!entry.activity.includes(short)) {
+    entry.activity.push(short)
+    if (entry.activity.length > 20) entry.activity.shift()
   }
 }
 
 export function apply(ctx: Context, config: Config) {
-  // Registered before the `enabled` gate on purpose: this skill documents the
-  // automatic capture *and* its knobs, which is how a session finds out that
-  // capture is off and how to turn it back on. Injected rather than declared in
-  // `inject` so a deployment without a skill catalog still gets capture.
-  ctx.inject(['skills'], (ctx) => {
-    ctx.skills.registerProvider(() => skillsProvider)
-  })
-
-  if (!config.enabled) {
-    console.log('[memory-auto] disabled via config')
-    return
-  }
+  // Keep the skill available when disabled so it can explain that setting.
+  ctx.inject(['skills'], (ctx) => { ctx.skills.registerProvider(() => skillsProvider) })
+  if (!config.enabled) return
 
   const memoryPath = defaultVaultPath(config.memoryPath)
-  const serverDir = resolveUnderHome(config.serverDir, 'memory-vault-server')
+  const serverDir = resolveServerDir(config.serverDir)
+  copyBundle(memoryPath, serverDir)
+  if (!existsSync(join(serverDir, 'server.py'))) console.warn(`[memory-auto] vault server not found at ${serverDir}`)
+  if (!existsSync(join(memoryPath, 'type-registry.yaml'))) console.warn(`[memory-auto] vault starter not found at ${memoryPath}`)
+  const digestConfig = { ...config, memoryPath, serverDir }
 
-  // Self-contained install. The vault is user data, so it is copied only when
-  // missing; the server directory is our code, so it is refreshed on every boot.
-  // 0.1.5 copied the server only when `server.py` was absent, which froze the
-  // Python code of every existing install (and shipped fixes to nobody).
-  // cpSync merges: a pip `.venv` or `__pycache__` left in the target survives.
-  const bundledServer = join(packageRoot, 'server')
-  // `resolve` because a checkout can legitimately point serverDir at the bundle
-  // itself (tests and local dev); copying a directory onto itself throws EINVAL.
-  if (existsSync(join(bundledServer, 'server.py')) && resolve(bundledServer) !== resolve(serverDir)) {
-    const firstBoot = !existsSync(join(serverDir, 'server.py'))
-    mkdirSync(serverDir, { recursive: true })
-    cpSync(bundledServer, serverDir, { recursive: true, force: true })
-    if (firstBoot) console.log(`[memory-auto] installed memory-vault-server -> ${serverDir}`)
-  }
-  if (ensure(memoryPath, join(packageRoot, 'vault'), 'type-registry.yaml')) {
-    console.log(`[memory-auto] installed vault starter -> ${memoryPath}`)
-  }
-
-  const digestConfig: DigestConfig = {
-    memoryPath,
-    serverDir,
-    provider: config.provider,
-    model: config.model,
-    maxTokens: config.maxTokens,
-    minTranscriptChars: config.minTranscriptChars,
-  }
-
-  if (!existsSync(join(serverDir, 'server.py'))) {
-    console.warn(
-      `[memory-auto] vault server not found at ${serverDir} and not bundled — the digest cannot write. ` +
-      'Set DSH_MEMORY_SERVER_DIR (or run `node scripts/bundle-assets.mjs` in a checkout).',
-    )
-  }
-  if (!existsSync(join(memoryPath, 'type-registry.yaml'))) {
-    console.warn(`[memory-auto] vault starter not found at ${memoryPath} — searches will fail until it exists.`)
-  }
-
-  const states = new Map<string, SessionState>()
-  const activities = new Map<string, string[]>()
-  const queued = new Map<string, 'commit' | 'compaction'>()
-  const sessionDirs = new Map<string, string>()
-  const projectCache = new Map<string, string>() // verified keys only — never negatives
-  const pendingDigests = new Set<Promise<void>>()
+  const live = new Map<Session, SessionEntry>()
+  const finishing = new Map<SessionEntry, Promise<void>>()
   let stopping = false
+  let timedOut = false
 
-  const ACTIVITY_MAX_LINES = 20
-  const ACTIVITY_MAX_CHARS = 80
+  const logFailure = (entry: SessionEntry, error: unknown) => {
+    console.warn(`[memory-auto] digest failed for ${entry.session.id}:`, error instanceof Error ? error.message : error)
+  }
 
-  const track = (sessionId: string, line: string) => {
-    const st = states.get(sessionId)
-    if (!st) return
-    st.hasActivity = true
-    const list = activities.get(sessionId) ?? []
-    if (!list.includes(line)) {
-      list.push(line)
-      if (list.length > ACTIVITY_MAX_LINES) list.shift()
-      activities.set(sessionId, list)
+  const pause = (entry: SessionEntry, reason: string) => {
+    if (entry.paused) return
+    entry.paused = true
+    entry.checkpoint = undefined
+    entry.controller?.abort()
+    console.warn(`[memory-auto] capture paused for session ${entry.session.id}: ${reason}; start a fresh session.`)
+  }
+
+  // A restored/forked prefix is immutable. Verify it once, and never send its
+  // contents to the extractor. A distinct stored workspace or remote host
+  // isn't safe to attribute to this object's header, even after resumption.
+  const historySafe = (entry: SessionEntry) => entry.history ??= (async () => {
+    if (entry.prefix === 0) return true
+    try {
+      const history = await entry.session.readEvents(SessionLogOffset(0), entry.prefix)
+      if (history.length !== entry.prefix) throw new Error('incomplete stored history')
+      for (const event of history) {
+        const change = workspaceChange(event)
+        if (change && (change.host !== undefined || change.cwd !== entry.session.header.cwd)) {
+          pause(entry, 'stored history has a different workspace or a remote host')
+          return false
+        }
+      }
+      return true
+    } catch (error) {
+      pause(entry, `cannot verify stored history (${error instanceof Error ? error.message : String(error)})`)
+      return false
+    }
+  })()
+
+  const verify = async (entry: SessionEntry): Promise<string | undefined> => {
+    if (entry.paused || timedOut || !(await historySafe(entry))) return
+    const cwd = entry.cwd
+    if (entry.paused || timedOut || !cwd) return
+    const current = await resolveProjectKey(cwd, { vaultPath: memoryPath })
+    if (entry.paused || timedOut || entry.cwd !== cwd) return
+    if (!current.verified) {
+      console.warn(`[memory-auto] capture skipped for ${entry.session.id}: ${current.message}`)
+      return
+    }
+    if (entry.key && entry.key !== current.key) {
+      pause(entry, `verified project changed from ${entry.key} to ${current.key}`)
+      return
+    }
+    return (entry.key = current.key)
+  }
+
+  const capture = async (entry: SessionEntry): Promise<boolean> => {
+    const { session } = entry
+    const end = session.seq
+    if (end <= entry.cursor || !entry.activity.length || entry.paused || timedOut) return false
+    const key = await verify(entry)
+    const directory = entry.cwd
+    if (!key || !directory || entry.paused || timedOut) return false
+    const events = await session.readEvents(entry.cursor, end)
+    if (entry.paused || timedOut) return false
+    if (events.length !== end - entry.cursor) throw new Error('incomplete transcript range')
+    const controller = new AbortController()
+    entry.controller = controller
+    try {
+      const completed = await digestSessionDSM(
+        ctx, digestConfig, session.id, directory, key, transcriptOfDSM(events), controller.signal,
+        async () => (await verify(entry)) === key,
+      )
+      if (completed) entry.cursor = end
+      return completed
+    } finally {
+      entry.controller = undefined
     }
   }
 
-  const summary = (sid: string) => (activities.get(sid) ?? []).join('\n')
-
-  /**
-   * Shared choke point for every capture path. Returns null when the key is
-   * unverified: callers must STOP (no digest, no checkpoint delivery) and keep
-   * the reason in their skip log. Negatives are never cached, so declaring
-   * the key (`Memory project:`) or creating the vault folder revalidates on
-   * the next call.
-   */
-  const projectFor = async (dir: string): Promise<string | null> => {
-    if (!dir) {
-      console.warn('[memory-auto] capture blocked: the session has no working directory')
-      return null
-    }
-    const cached = projectCache.get(dir)
-    if (cached) return cached
-    // Declared (`Memory project:` in the closest AGENTS.md) beats heuristics.
-    const resolved = await resolveProjectKey(dir, { vaultPath: memoryPath })
-    if (!resolved.verified) {
-      console.warn(`[memory-auto] capture blocked: ${resolved.message}`)
-      return null
-    }
-    projectCache.set(dir, resolved.key)
-    return resolved.key
-  }
-
-  const blockedReason = (sid: string, via: string) =>
-    `[memory-auto] ${via} skip ${sid}: no verified project (see the capture-blocked warning above for how to declare it)`
-
-  /** Shared capture gate: verified key for `sid` (synced onto `st.project`), or null after logging the skip. */
-  const gatedProject = async (sid: string, via: string, dir = sessionDirs.get(sid) ?? ''): Promise<string | null> => {
-    const st = states.get(sid)
-    const proj = await projectFor(dir)
-    if (!proj) {
-      console.warn(blockedReason(sid, via))
-      return null
-    }
-    if (st) st.project = proj
-    return proj
-  }
-
-  // Session and agent notifications do not await listeners. Join the writes on unload.
-  const runDigest = (sid: string, task: () => Promise<void>) => {
-    const pending = task().catch((err: unknown) => {
-      console.warn(`[memory-auto] digest failed for ${sid}:`, err instanceof Error ? err.message : err)
-    }).finally(() => { pendingDigests.delete(pending) })
-    pendingDigests.add(pending)
-    return pending
+  const finalCapture = (entry: SessionEntry): Promise<void> => {
+    live.delete(entry.session)
+    entry.checkpoint = undefined
+    // If idle saved the prefix, capture() sees its updated cursor and only
+    // reads the tail. The whole chain is tracked even after session disposal.
+    const job = Promise.resolve(entry.running)
+      .then(() => capture(entry))
+      .then(() => undefined, (error: unknown) => logFailure(entry, error))
+      .finally(() => { finishing.delete(entry) })
+    finishing.set(entry, job)
+    return job
   }
 
   ctx.on('session/created', (session) => {
     if (stopping) return
-    // This event is synchronous; initialize before the first session/event.
-    states.set(session.id, createSessionState(''))
-    sessionDirs.set(session.id, session.header.cwd ?? '')
+    const prefix = SessionLogOffset(Math.max(session.firstLifecycleSeq, session.inheritedEventCount))
+    live.set(session, { session, prefix, cursor: prefix, cwd: session.header.cwd,
+      activity: [], idleDone: false, paused: false })
   })
 
   ctx.on('session/disposed', (session) => {
-    const sid = session.id
-    const st = states.get(sid)
-    if (!st || stopping) return
-    states.delete(sid)
-    activities.delete(sid)
-    queued.delete(sid)
-    sessionDirs.delete(sid)
-    if (!st.hasActivity) {
-      console.log(`[memory-auto] digest skip ${sid}: no activity`)
-      return
-    }
-    const dir = session.header.cwd ?? ''
-    return runDigest(sid, async () => {
-      const proj = await gatedProject(sid, 'digest', dir)
-      if (!proj) return
-      await digestSessionDSM(ctx, digestConfig, sid, dir, proj, transcriptOfDSM(await session.readEvents()))
-    })
+    const entry = live.get(session)
+    if (entry) return finalCapture(entry)
   })
 
   ctx.on('agent/status', ({ agent, status }) => {
-    if (status !== 'idle' || stopping) return
-    const sid = agent.session.id
-    const st = states.get(sid)
-    if (!st) return
-    const activity = summary(sid)
-    if (!idleCheckpoint(st, activity)) return
-    const dir = sessionDirs.get(sid) ?? ''
-    return runDigest(sid, async () => {
-      const proj = await gatedProject(sid, 'idle checkpoint')
-      if (!proj) {
-        // Let a later idle retry once the key is fixed.
-        st.checkpointDelivered = false
-        return
-      }
-      console.log(`[memory-auto] idle checkpoint digest for ${sid}`)
-      await digestSessionDSM(ctx, digestConfig, sid, dir, proj, activity)
-    })
+    const entry = live.get(agent.session)
+    if (status !== 'idle' || stopping || !entry || entry.paused || entry.idleDone || entry.running || !entry.activity.length) return
+    entry.running = capture(entry)
+      .then((completed) => { entry.idleDone = completed }, (error: unknown) => logFailure(entry, error))
+      .finally(() => { entry.running = undefined })
   })
 
   ctx.on('session/event', (session, event) => {
-    const sid = session.id
-    const st = states.get(sid)
-    if (!st) return
-    if (event.type === 'compaction/start' && st.hasActivity) {
-      queued.set(sid, 'compaction')
+    const entry = live.get(session)
+    if (stopping || !entry || entry.paused) return
+    const change = workspaceChange(event)
+    if (change) {
+      if (change.host !== undefined || typeof change.cwd !== 'string' || !isAbsolute(change.cwd)) {
+        pause(entry, 'workspace is remote or not an absolute local path')
+      } else if (change.cwd !== entry.cwd) {
+        if (entry.activity.length) pause(entry, 'workspace changed after activity')
+        else entry.cwd = change.cwd
+      }
     } else if (event.type === 'tool/call') {
-      const cmd = toolCommand(event.data.arguments)?.trim()
-      if (!cmd) return
-      track(sid, `${event.data.name}: ${cmd.slice(0, ACTIVITY_MAX_CHARS)}`)
-      if (isGitCommit(cmd)) queued.set(sid, 'commit')
+      const command = toolCommand(event.data.arguments)
+      track(entry, `tool/call ${event.data.name}: ${command ?? ''}`)
+      if (command && isGitCommit(command)) entry.checkpoint = 'commit'
+    } else if (event.type === 'tool/result') {
+      track(entry, 'tool/result')
+    } else if (event.type === 'compaction/start' && entry.activity.length) {
+      entry.checkpoint = 'compaction'
     } else if (event.type === 'user/message' || event.type === 'assistant/message') {
       const message = event.type === 'user/message' ? event.data : event.data.message
       if (message.role === 'user' && message.source.kind !== 'user') return
       const text = extractTextContent(message.content).trim()
-      if (text) track(sid, `${event.type}: ${text.slice(0, ACTIVITY_MAX_CHARS)}`)
+      if (text) track(entry, `${event.type}: ${text}`)
     }
   })
 
   ctx.on('agent/pre-step', async ({ agent }, next) => {
-    const sid = agent.session.id
     const decision = await next()
-    const pending = queued.get(sid)
-    const st = states.get(sid)
-    if (decision.kind === 'reject' || !pending || !st || stopping) return decision
-    if (!await gatedProject(sid, `${pending} checkpoint`)) return decision
-    if (stopping || states.get(sid) !== st || queued.get(sid) !== pending) return decision
-    queued.delete(sid)
-    const text = pending === 'commit' ? buildCommitCheckpointPrompt(st) : compactingCheckpoint(st, summary(sid))
-    if (!text) return decision
-    const checkpoint = createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'memory-auto' } })
-    return { ...decision, messages: [...decision.messages, checkpoint] }
+    const entry = live.get(agent.session)
+    const checkpoint = entry?.checkpoint
+    if (stopping || !entry || !checkpoint || decision.kind === 'reject') return decision
+    const project = await verify(entry)
+    if (!project || stopping || entry.paused || live.get(agent.session) !== entry || entry.checkpoint !== checkpoint) return decision
+    entry.checkpoint = undefined
+    const state = { project, hasActivity: true, checkpointDelivered: false, queuedCheckpoint: null }
+    const text = checkpoint === 'commit' ? buildCommitCheckpointPrompt(state) : buildCheckpointPrompt(state, entry.activity.join('\n'))
+    const message = createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'memory-auto' } })
+    return { ...decision, messages: [...decision.messages, message] }
   })
 
   ctx.effect(() => async () => {
     stopping = true
-    console.log(`[memory-auto] dispose batch ${sessionDirs.size} sessions`)
-    for (const [sid, dir] of sessionDirs) {
-      if (!states.get(sid)?.hasActivity) continue
-      const activity = summary(sid)
-      runDigest(sid, async () => {
-        const proj = await gatedProject(sid, 'dispose digest', dir)
-        if (!proj) return
-        await digestSessionDSM(ctx, digestConfig, sid, dir, proj, activity)
-      })
+    for (const entry of live.values()) finalCapture(entry)
+    if (!finishing.size) return
+    let timer: NodeJS.Timeout | undefined
+    try {
+      await Promise.race([
+        Promise.all(finishing.values()),
+        new Promise<void>((done) => {
+          timer = setTimeout(() => {
+            timedOut = true
+            for (const entry of finishing.keys()) entry.controller?.abort()
+            console.warn('[memory-auto] unload deadline reached; unfinished captures cancelled')
+            done()
+          }, UNLOAD_DRAIN_MS)
+        }),
+      ])
+    } finally {
+      clearTimeout(timer)
     }
-    await Promise.all(pendingDigests)
   })
 
   console.log(`[memory-auto] active memoryPath=${memoryPath} serverDir=${serverDir} llm=${config.provider}/${config.model}`)

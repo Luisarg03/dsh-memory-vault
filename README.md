@@ -36,14 +36,14 @@ derived from it.
 
 ## Install
 
-Use plugin version **0.3.2** for DSH **0.3.0-rc.2 or newer in the 0.3 series**.
+Use plugin version **0.4.0** for DSH **0.3.0-rc.2 or newer in the 0.3 series**.
 For DSH 0.2, stay on plugin version **0.3.1**. No version exemptions are needed.
 
-Once 0.3.2 is published to npm:
+**Install from npm:**
 
 ```sh
 # 1. install both plugins (npm, prebuilt — no build approvals, no repo clone)
-dsh plugin --profile web add @luisarg/memory-mcp@0.3.2 @luisarg/memory-auto@0.3.2
+dsh plugin --profile web add @luisarg/memory-mcp@0.4.0 @luisarg/memory-auto@0.4.0
 
 # 2. launch — first boot installs the vault server under $DSH_HOME (~/.dsh by
 #    default) and the vault starter at ~/.memories, automatically
@@ -56,6 +56,10 @@ dsh --profile web --dump-config | grep -A8 memory
 > The version is pinned because pnpm's default `minimumReleaseAge` (3 days) would otherwise
 > resolve an older release. The bundled Python server is refreshed on every boot; the vault is
 > never overwritten — it copies only what is missing, so your entries survive upgrades.
+
+> **Upgrading to 0.4.0** does not require a manual reindex. If you need to rebuild the
+> index, [back up and test a copy first](docs/central-zone.md#reindexado-con-copia-verificable).
+> The rebuild preserves SQLite-only profiles and reports ambiguous entries instead of merging them.
 
 > **Upgrading from 0.1.5**: the default vault moved from `$DSH_HOME/memory-vault` to
 > `~/.memories` (the central zone in [`docs/central-zone.md`](docs/central-zone.md)). Entries
@@ -71,7 +75,7 @@ pnpm build
 mkdir -p dist/releases
 pnpm -C packages/memory-mcp pack --pack-destination "$PWD/dist/releases"
 pnpm -C packages/memory-auto pack --pack-destination "$PWD/dist/releases"
-dsh plugin --profile web add "$PWD/dist/releases/luisarg-memory-mcp-0.3.2.tgz" "$PWD/dist/releases/luisarg-memory-auto-0.3.2.tgz"
+dsh plugin --profile web add "$PWD/dist/releases/luisarg-memory-mcp-0.4.0.tgz" "$PWD/dist/releases/luisarg-memory-auto-0.4.0.tgz"
 ```
 
 Keep the local tarballs for subsequent package operations. Installing the repo root
@@ -160,9 +164,15 @@ The vault starter is an OKF bundle: `templates/` (one per entry type), `type-reg
 from git.
 
 **Runtime for the server**: `uv` on PATH is recommended but not required. The bundled
-`launcher.mjs` runs the server with `uv run` when uv is present, and otherwise falls back to a
-pip-managed venv (`python3 -m venv` + `pip install -r requirements.txt`; the first boot needs
-network). Both packages are self-contained: they ship the Python server and the vault starter.
+`launcher.mjs` first runs `uv sync --locked --directory <dir>`; when uv is absent or that
+preflight fails, it falls back to a serialized pip-managed venv at `.venv-pip`
+(`python3 -m venv` + `pip install -r requirements.txt`; the first boot needs network). The
+pip environment is separate from uv's `.venv`, and concurrent starts share an OS-level lock so
+only one bootstraps it. The first pip or uv environment bootstrap may need network; the
+helper bounds pip and venv commands at 300s and 120s by default. The Windows `msvcrt` lock
+path is implemented but not covered by the CI tests. Once the server process starts, a
+failure is reported as-is — the launcher never starts a second server on the same stdio
+stream. Both packages are self-contained: they ship the Python server and the vault starter.
 
 ## Operations
 
@@ -179,7 +189,7 @@ printf '%s\n' \
   '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"cli","version":"0"}}}' \
   '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
   '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ping","arguments":{}}}' \
-  | MEMORY_PATH=$HOME/.memories uv run --directory memory-vault-server python server.py
+  | MEMORY_PATH=$HOME/.memories uv run --locked --directory memory-vault-server python server.py
 
 # a second harness instance on another port (testing without touching your main session)
 pnpm dsh web --port 3090
@@ -221,9 +231,10 @@ For a custom vault, declare your own entry with `MEMORY_PATH` — the shared def
 > Prefer to configure by hand? The manual shapes still work: in opencode the key must be
 > **`environment`** (`env` is silently ignored and the server falls back to the default vault),
 > and the plugin skills are a DSH feature that does **not** travel over MCP — copy the
-> `SKILL.md` files into a directory the client reads and rename the tool prefix
-> (`mcp__memory__*` → `memory-server_*` in opencode, → `mcp__memory-server__*` in PI). The
-> adapter packages do both for you.
+> `SKILL.md` files into a directory the client reads, rename the tool prefix and the server name
+> (`mcp__memory__*` with the server called `memory` → `memory-server_*` with the server called
+> `memory-server` in opencode, → `mcp__memory-server__*` with the server called
+> `memory-server` in PI). The adapter packages do both for you.
 
 ## Development
 

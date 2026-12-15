@@ -1,7 +1,8 @@
-import { spawn, type ChildProcess } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import readline from 'node:readline'
+import { setTimeout as delay } from 'node:timers/promises'
 import { BlockAssembler, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { extractTextContent } from '@deepseek-ai/dsh-llm/message'
 import type { FinishReason, GenerateOptions, Message } from '@deepseek-ai/dsh-llm'
@@ -18,7 +19,7 @@ declare module '@deepseek-ai/dsh-llm' {
 }
 import {
   buildExtractionPrompt,
-  chunkTranscript,
+  transcriptChunks,
   repairJson,
   validateEntries,
   type TagCatalogEntry,
@@ -131,8 +132,7 @@ export function transcriptOfDSM(events: readonly SessionEvent[]): string {
         if (text) lines.push(`## tool_result\n${text.slice(0, 1000)}`)
         break
       }
-      default:
-        if (event.type.startsWith('compaction/')) lines.push(`## ${event.type}\n${JSON.stringify(event.data).slice(0, 500)}`)
+      // Compaction summaries may quote a restored/fork-inherited prefix.
     }
   }
   return lines.join('\n\n')
@@ -161,6 +161,13 @@ export interface DigestConfig {
   minTranscriptChars: number
 }
 
+export interface ExtractOptions {
+  contextFiles?: { criticalFacts?: string; claude?: string }
+  signal?: AbortSignal
+  tagCatalog?: TagCatalogEntry[]
+  omissionNote?: string
+}
+
 /**
  * Run one extraction call through the harness's `ctx.llm` service: build the
  * prompt, stream, assemble, repair and validate the JSON entries.
@@ -170,11 +177,11 @@ export async function extractEntriesWithLlm(
   config: DigestConfig,
   project: string,
   transcript: string,
-  contextFiles?: { criticalFacts?: string; claude?: string },
-  signal?: AbortSignal,
-  tagCatalog: TagCatalogEntry[] = [],
+  options: ExtractOptions = {},
 ): Promise<ValidEntry[]> {
-  const { system, user } = buildExtractionPrompt(project, transcript, contextFiles, tagCatalog)
+  const { contextFiles, signal, tagCatalog = [], omissionNote } = options
+  if (signal?.aborted) throw new DOMException('digest aborted', 'AbortError')
+  const { system, user } = buildExtractionPrompt(project, transcript, contextFiles, tagCatalog, omissionNote)
   const assembler = new BlockAssembler()
   const messages: Message[] = [
     createUserMessage({
@@ -182,7 +189,7 @@ export async function extractEntriesWithLlm(
       source: { kind: 'memory-auto' },
     }),
   ]
-  const options: GenerateOptions = {
+  const generateOptions: GenerateOptions = {
     provider: config.provider,
     model: config.model,
     messages,
@@ -190,7 +197,7 @@ export async function extractEntriesWithLlm(
     maxTokens: config.maxTokens,
     ...(signal === undefined ? {} : { signal }),
   }
-  for await (const chunk of ctx.llm.stream(options)) assembler.push(chunk)
+  for await (const chunk of ctx.llm.stream(generateOptions)) assembler.push(chunk)
   const error = finishError(assembler.finish)
   if (error !== undefined) throw error
   const text = assembler
@@ -199,6 +206,7 @@ export async function extractEntriesWithLlm(
     .map((b) => b.text)
     .join('')
   const parsed = repairJson(text)
+  if (!Array.isArray(parsed)) throw new Error('extraction did not return a JSON array')
   return validateEntries(parsed)
 }
 
@@ -208,123 +216,102 @@ export interface McpClient {
   close(): Promise<void>
 }
 
-export function connectMcp(memoryPath: string, serverDir: string): Promise<McpClient> {
-  return new Promise((resolve, reject) => {
-    // Single decision point: the server bundle's launcher.mjs picks `uv run`
-    // or a pip-managed .venv. Legacy hand-made server dirs without a launcher
-    // keep the old direct `uv run` spawn.
-    const launcher = join(serverDir, 'launcher.mjs')
-    const [command, args] = existsSync(launcher)
-      ? [process.execPath, [launcher]]
-      : ['uv', ['run', '--directory', serverDir, 'python', 'server.py']]
-    const child: ChildProcess = spawn(
-      command,
-      args,
-      {
-        env: { ...process.env, MEMORY_PATH: memoryPath, UV_CACHE_DIR: process.env.UV_CACHE_DIR ?? '/tmp/uv-cache' },
-        stdio: ['pipe', 'pipe', 'inherit'],
-      },
-    )
-    const pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>()
-    let nextId = 1
-    let closed = false
+export async function connectMcp(memoryPath: string, serverDir: string, signal?: AbortSignal): Promise<McpClient> {
+  signal?.throwIfAborted()
+  const launcher = join(serverDir, 'launcher.mjs')
+  const [command, args] = existsSync(launcher)
+    ? [process.execPath, [launcher]] as const
+    : ['uv', ['run', '--directory', serverDir, 'python', 'server.py']] as const
+  const child = spawn(command, args, {
+    env: { ...process.env, MEMORY_PATH: memoryPath },
+    stdio: ['pipe', 'pipe', 'inherit'],
+  })
+  const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity })
+  const pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>()
+  let nextId = 1
+  let closing: Promise<void> | undefined
+  let exited = false
+  const onAbort = () => { void close(new DOMException('digest aborted', 'AbortError')) }
+  const exit = new Promise<void>((done) => child.once('close', (code) => {
+    exited = true
+    done()
+    void close(new Error(`memory-vault-server exited (code ${code})`))
+  }))
 
-    const failAll = (err: Error) => {
-      for (const [, p] of pending) {
-        clearTimeout(p.timer)
-        p.reject(err)
+  function close(error = new Error('memory-vault-server closed')): Promise<void> {
+    if (closing) return closing
+    closing = (async () => {
+      signal?.removeEventListener('abort', onAbort)
+      for (const { timer, reject } of pending.values()) {
+        clearTimeout(timer)
+        reject(error)
       }
       pending.clear()
-    }
-
-    child.on('error', (err) => {
-      closed = true
-      failAll(new Error(`memory-vault-server spawn failed: ${err.message}`))
-      reject(err)
-    })
-    child.on('exit', (code) => {
-      if (closed) return
-      closed = true
-      failAll(new Error(`memory-vault-server exited unexpectedly (code ${code})`))
-      reject(new Error(`memory-vault-server exited before initialize (code ${code})`))
-    })
-
-    const rl = readline.createInterface({ input: child.stdout!, crlfDelay: Infinity })
-    rl.on('line', (line) => {
-      let msg: any
+      rl.close()
+      child.stdin.end()
+      if (exited) return
+      child.kill('SIGTERM') // The launcher forwards this to its active child.
+      let timer: NodeJS.Timeout | undefined
       try {
-        msg = JSON.parse(line)
-      } catch {
-        return
+        await Promise.race([exit, new Promise<void>((done) => {
+          timer = setTimeout(() => { child.kill('SIGKILL'); done() }, 500)
+          timer.unref()
+        })])
+      } finally {
+        clearTimeout(timer)
       }
-      if (typeof msg?.id === 'number') {
-        const p = pending.get(msg.id)
-        if (!p) return
-        pending.delete(msg.id)
-        clearTimeout(p.timer)
-        if (msg.error) p.reject(new Error(`MCP error: ${msg.error.message ?? JSON.stringify(msg.error)}`))
-        else p.resolve(msg.result)
-      }
+    })()
+    return closing
+  }
+
+  signal?.addEventListener('abort', onAbort, { once: true })
+  child.on('error', (error) => { void close(error) })
+  child.stdin.on('error', (error) => { void close(error) })
+  rl.on('line', (line) => {
+    let msg: { id?: number; error?: { message?: string }; result?: unknown } | null
+    try { msg = JSON.parse(line) } catch { return }
+    if (typeof msg?.id !== 'number') return
+    const request = pending.get(msg.id)
+    if (!request) return
+    pending.delete(msg.id)
+    clearTimeout(request.timer)
+    if (msg.error) request.reject(new Error(`MCP error: ${msg.error.message ?? JSON.stringify(msg.error)}`))
+    else request.resolve(msg.result)
+  })
+  const send = (method: string, params: unknown, timeoutMs = MCP_CALL_TIMEOUT_MS): Promise<unknown> =>
+    new Promise((resolve, reject) => {
+      if (closing || !child.stdin.writable) { reject(new Error('memory-vault-server is not running')); return }
+      const id = nextId++
+      const packet = JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n'
+      const timer = setTimeout(() => {
+        pending.delete(id)
+        reject(new Error(`MCP call ${method} timed out after ${timeoutMs}ms`))
+      }, timeoutMs)
+      pending.set(id, { resolve, reject, timer })
+      child.stdin.write(packet)
     })
 
-    const send = (method: string, params: unknown, timeoutMs: number = MCP_CALL_TIMEOUT_MS): Promise<unknown> =>
-      new Promise((res, rej) => {
-        if (closed || !child.stdin?.writable) {
-          rej(new Error('memory-vault-server is not running'))
-          return
-        }
-        const id = nextId++
-        const timer = setTimeout(() => {
-          pending.delete(id)
-          rej(new Error(`MCP call ${method} timed out after ${timeoutMs}ms`))
-        }, timeoutMs)
-        pending.set(id, { resolve: res, reject: rej, timer })
-        child.stdin!.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n')
-      })
-
-    const notify = (method: string, params: unknown) => {
-      if (!closed && child.stdin?.writable) {
-        child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method, params }) + '\n')
-      }
-    }
-
-    // initialize handshake (notifications are fire-and-forget: no id, no reply)
-    void send('initialize', {
+  try {
+    await send('initialize', {
       protocolVersion: '2025-06-18',
       capabilities: {},
       clientInfo: { name: 'memory-auto', version: '0.1.0' },
     })
-      .then(() => {
-        notify('notifications/initialized', {})
-      })
-      .then(() => {
-        if (closed) throw new Error('memory-vault-server closed during handshake')
-        resolve({
-          callTool: (name, args, timeoutMs = MCP_CALL_TIMEOUT_MS) =>
-            send('tools/call', { name, arguments: args }, timeoutMs).then((result: any) => {
-              if (result?.isError) {
-                const text = Array.isArray(result.content) ? result.content.map((c: any) => c?.text ?? '').join('') : JSON.stringify(result)
-                throw new Error(`tool ${name} failed: ${text}`)
-              }
-              return result
-            }),
-          close: async () => {
-            if (closed) return
-            closed = true
-            for (const [, p] of pending) clearTimeout(p.timer)
-            pending.clear()
-            if (child.exitCode !== null) return
-            child.kill()
-            await new Promise((r) => child.once('exit', r))
-          },
-        })
-      })
-      .catch((err) => {
-        closed = true
-        child.kill()
-        reject(err)
-      })
-  })
+    signal?.throwIfAborted()
+    if (closing) throw new Error('memory-vault-server closed during handshake')
+    child.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}\n')
+    return {
+      callTool: async (name, args, timeoutMs) => {
+        const result = await send('tools/call', { name, arguments: args }, timeoutMs)
+        if ((result as { isError?: boolean } | null)?.isError) throw new Error(`tool ${name} failed: ${toolText(result)}`)
+        return result
+      },
+      close,
+    }
+  } catch (error) {
+    await close()
+    throw error
+  }
 }
 
 /**
@@ -333,13 +320,23 @@ export function connectMcp(memoryPath: string, serverDir: string): Promise<McpCl
  * through untouched: the server normalizes aliases/new tags centrally and
  * reports them back (`tags` + `new_tags`), which we surface in the log.
  */
-export async function writeEntries(client: McpClient, project: string, entries: ValidEntry[]): Promise<{ upserted: number; failed: number; newTags: string[] }> {
+export async function writeEntries(
+  client: McpClient,
+  project: string,
+  entries: ValidEntry[],
+  signal?: AbortSignal,
+  stillValid: () => Promise<boolean> = async () => true,
+): Promise<{ upserted: number; failed: number; newTags: string[] }> {
   let upserted = 0
   let failed = 0
   const newTags: string[] = []
-  for (const e of entries) {
+  for (const [index, e] of entries.entries()) {
+    if (signal?.aborted || !(await stillValid()) || signal?.aborted) {
+      failed += entries.length - index
+      break
+    }
     try {
-      const res: any = await client.callTool(`store_${e.entry_type}`, {
+      const res = await client.callTool(`store_${e.entry_type}`, {
         project,
         content: e.content,
         ...(e.description ? { description: e.description } : {}),
@@ -349,6 +346,8 @@ export async function writeEntries(client: McpClient, project: string, entries: 
         ...(e.entry_type === 'fact' ? { confidence: e.confidence } : {}),
         ...(e.openspec_change_id ? { openspec_change_id: e.openspec_change_id } : {}),
       })
+      // The server accepted the write; count it honestly even if an abort raced
+      // the response. The caller keeps its cursor back and the vault upserts.
       upserted += 1
       try {
         const parsed = JSON.parse(toolText(res))
@@ -367,12 +366,7 @@ export async function writeEntries(client: McpClient, project: string, entries: 
   return { upserted, failed, newTags }
 }
 
-/**
- * Full post-session digest: connect first, fetch the relevant tag slice,
- * extract via ctx.llm (with retries), write via the same client. Never
- * throws; logs the outcome with actual counts — storage failures are
- * reported, never silently dropped.
- */
+/** True when the caller can advance its cursor, even if there was nothing to store. */
 export async function digestSessionDSM(
   ctx: Context,
   config: DigestConfig,
@@ -381,73 +375,47 @@ export async function digestSessionDSM(
   project: string,
   text: string,
   signal?: AbortSignal,
-): Promise<void> {
-  // Direct-call boundary: the plugin gates on verified projects before
-  // calling, but never let an empty key reach the store (silent create).
-  if (!project?.trim()) {
-    log(`digest ${sessionId}: skip without verified project`)
-    return
-  }
-  if (!text.trim()) {
-    log(`digest skip ${sessionId}: empty`)
-    return
-  }
-  const transcript = `## context\nproject: ${project}\ndirectory: ${directory}\n\n${text.trim()}`
-  if (transcript.length < (config.minTranscriptChars ?? MIN_DIGEST_TRANSCRIPT_CHARS)) {
-    log(`digest skip ${sessionId}: too short ${transcript.length}`)
-    return
-  }
+  stillValid: () => Promise<boolean> = async () => true,
+): Promise<boolean> {
+  if (!project.trim() || signal?.aborted) return false
+  text = text.trim()
+  if (!text || text.length < (config.minTranscriptChars ?? MIN_DIGEST_TRANSCRIPT_CHARS)) return true
+  const transcript = `## context\nproject: ${project}\ndirectory: ${directory}\n\n${text}`
+  const { chunks, omittedChars } = transcriptChunks(transcript)
+  const omissionNote = omittedChars ? `omitted ${omittedChars} characters between the opening and latest content` : ''
+  if (omissionNote) console.warn(`[memory-auto] digest ${sessionId}: ${omissionNote}`)
 
-  // Connect BEFORE extraction: no point paying for the LLM call when the
-  // vault is unreachable, and one client serves catalog + storage.
-  let client: McpClient
+  let client: McpClient | undefined
   try {
-    client = await connectMcp(config.memoryPath, config.serverDir)
-  } catch (err) {
-    console.warn(`[memory-auto] digest ${sessionId}: cannot reach vault server:`, err instanceof Error ? err.message : err)
-    return
-  }
-  try {
+    client = await connectMcp(config.memoryPath, config.serverDir, signal)
     const catalog = await fetchTagCatalog(client, deriveCatalogQuery(project, transcript))
-    if (!catalog) {
-      console.warn(`[memory-auto] digest ${sessionId}: list_tags unavailable, extracting without known tags (server still normalizes on write)`)
-    }
-    const knownTags = catalog?.tags ?? []
-
-    const chunks = chunkTranscript(transcript)
+    if (!catalog) log(`digest ${sessionId}: tag catalog unavailable; store still validates tags`)
     const entries: ValidEntry[] = []
     for (const chunk of chunks) {
-      let attempt = 0
-      for (;;) {
+      const timeout = AbortSignal.timeout(30_000)
+      const extractionSignal = signal ? AbortSignal.any([signal, timeout]) : timeout
+      for (let attempt = 0; ; attempt += 1) {
+        extractionSignal.throwIfAborted()
+        if (!(await stillValid())) return false
+        extractionSignal.throwIfAborted()
         try {
-          const got = await extractEntriesWithLlm(ctx, config, project, chunk, undefined, signal, knownTags)
-          entries.push(...got)
+          entries.push(...await extractEntriesWithLlm(ctx, config, project, chunk, {
+            signal: extractionSignal, tagCatalog: catalog?.tags ?? [], omissionNote,
+          }))
           break
-        } catch (err) {
-          attempt += 1
-          if (attempt >= LLM_RETRIES || signal?.aborted) {
-            console.warn(`[memory-auto] digest extraction failed after ${attempt} attempt(s):`, err instanceof Error ? err.message : err)
-            break
-          }
-          const delay = LLM_RETRY_DELAYS_MS[attempt - 1] ?? 5_000
-          log(`digest extraction retry ${attempt}/${LLM_RETRIES} in ${delay}ms`)
-          await new Promise((r) => setTimeout(r, delay))
+        } catch (error) {
+          if (extractionSignal.aborted || attempt + 1 >= LLM_RETRIES) throw error
+          await delay(LLM_RETRY_DELAYS_MS[attempt], undefined, { signal: extractionSignal })
         }
       }
-      if (signal?.aborted) break
     }
-
-    if (entries.length === 0) {
-      log(`digest ${sessionId}: no entries extracted`)
-      return
-    }
-
-    const { upserted, failed, newTags } = await writeEntries(client, project, entries)
+    const { upserted, failed, newTags } = await writeEntries(client, project, entries, signal, stillValid)
     log(`digest ${sessionId}: ${upserted} upserted, ${failed} failed (${entries.length} extracted)${newTags.length > 0 ? ` new tags: ${newTags.join(', ')}` : ''}`)
-    if (failed > 0) {
-      console.warn(`[memory-auto] digest ${sessionId}: ${failed} entries NOT stored (see warnings above)`)
-    }
+    return failed === 0 && !signal?.aborted
+  } catch (error) {
+    console.warn(`[memory-auto] digest ${sessionId} failed:`, error instanceof Error ? error.message : error)
+    return false
   } finally {
-    await client.close().catch(() => {})
+    await client?.close()
   }
 }

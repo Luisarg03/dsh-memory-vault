@@ -1,12 +1,12 @@
 import { afterAll, describe, expect, it } from 'vitest'
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   buildCheckpointPrompt,
   buildCommitCheckpointPrompt,
   buildExtractionPrompt,
-  chunkTranscript,
+  transcriptChunks,
   compactingCheckpoint,
   createSessionState,
   EXTRACTABLE_TYPES,
@@ -14,6 +14,7 @@ import {
   idleCheckpoint,
   isGitCommit,
   isSupportedVersion,
+  isValidProjectKeySyntax,
   parseMemoryProjectDeclaration,
   repairJson,
   resolveProjectKey,
@@ -204,17 +205,30 @@ describe('buildExtractionPrompt', () => {
   })
 })
 
-describe('chunkTranscript', () => {
+describe('transcriptChunks', () => {
   it('returns a single chunk for short transcripts', () => {
-    expect(chunkTranscript('short')).toEqual(['short'])
+    expect(transcriptChunks('short')).toEqual({ chunks: ['short'], omittedChars: 0 })
   })
 
   it('splits oversized transcripts with overlap and a cap', () => {
     const text = 'x'.repeat(60_000)
-    const chunks = chunkTranscript(text)
-    expect(chunks.length).toBeGreaterThan(1)
-    expect(chunks.length).toBeLessThanOrEqual(3)
+    const { chunks, omittedChars } = transcriptChunks(text)
+    expect(chunks).toHaveLength(3)
     expect(chunks[0].length).toBe(25_000)
+    expect(chunks[1].slice(0, 1_000)).toBe(chunks[0].slice(-1_000))
+    expect(chunks[0].length + chunks[1].length + chunks[2].length - 2_000).toBe(text.length)
+    expect(omittedChars).toBe(0)
+  })
+
+  it('keeps the true opening and end and counts the omitted middle', () => {
+    const text = `BEGIN${'a'.repeat(50_000)}${'b'.repeat(50_000)}END`
+    const { chunks, omittedChars } = transcriptChunks(text)
+    expect(chunks).toHaveLength(3)
+    expect(chunks[0].startsWith('BEGIN')).toBe(true)
+    expect(chunks[2].endsWith('END')).toBe(true)
+    const visible = chunks[0] + chunks[1].slice(1_000) + chunks[2].slice(1_000)
+    expect(visible).toContain('middle of transcript omitted')
+    expect(text.length - visible.replace('\n\n[... middle of transcript omitted ...]\n\n', '').length).toBe(omittedChars)
   })
 })
 
@@ -279,9 +293,25 @@ describe('parseMemoryProjectDeclaration', () => {
     expect(parseMemoryProjectDeclaration('Memory project: org/repo')).toBe('org/repo')
   })
 
-  it('returns null when absent or empty', () => {
+  it('distinguishes absence from an explicitly empty declaration', () => {
     expect(parseMemoryProjectDeclaration('# no declaration here\n')).toBeNull()
-    expect(parseMemoryProjectDeclaration('Memory project:   \n')).toBeNull()
+    expect(parseMemoryProjectDeclaration('Memory project:   \n')).toBe('')
+  })
+
+  it('does not trim the declared key', () => {
+    expect(parseMemoryProjectDeclaration('Memory project:  spaced-proj \n')).toBe('spaced-proj ')
+  })
+  it('matches the store project-key contract', () => {
+    expect(isValidProjectKeySyntax('org/repo')).toBe(true)
+    expect(isValidProjectKeySyntax('área con espacios/repo')).toBe(true)
+    expect(isValidProjectKeySyntax('org/C:algo')).toBe(false)
+    expect(isValidProjectKeySyntax('C:repo')).toBe(false)
+    expect(isValidProjectKeySyntax('a\\b')).toBe(false)
+    expect(isValidProjectKeySyntax('a//b')).toBe(false)
+    expect(isValidProjectKeySyntax('a/')).toBe(false)
+    expect(isValidProjectKeySyntax('a/\u0000b')).toBe(false)
+    expect(isValidProjectKeySyntax('a/\u0085b')).toBe(false)
+    expect(isValidProjectKeySyntax(' org/repo')).toBe(false)
   })
 })
 
@@ -375,6 +405,25 @@ describe('resolveProjectKey', () => {
     expect(r.key).toBe('typo-proj')
     expect(r.verified).toBe(false)
     expect(r.message).toContain('typo-proj')
+  })
+
+  it('does not infer a project over an empty declaration or a missing working directory', async () => {
+    const vault = vaultWith('real-proj')
+    const work = fixture()
+    writeFileSync(join(work, 'package.json'), '{"name":"real-proj"}')
+    writeFileSync(join(work, 'AGENTS.md'), 'Memory project: \n')
+    expect(await resolveProjectKey(work, { vaultPath: vault })).toMatchObject({ key: '', source: 'agents', verified: false })
+    expect(await resolveProjectKey(join(work, 'missing'), { vaultPath: vault, configuredProject: 'real-proj' }))
+      .toMatchObject({ verified: false })
+  })
+
+  it('trusts the configured vault alias but not links to projects inside it', () => {
+    const vault = vaultWith('real-proj')
+    const alias = join(fixture(), 'vault-alias')
+    symlinkSync(vault, alias, 'junction')
+    symlinkSync(join(vault, 'projects', 'real-proj'), join(vault, 'projects', 'project-alias'), 'junction')
+    expect(verifyProjectKey(alias, 'real-proj')).toBe(true)
+    expect(verifyProjectKey(alias, 'project-alias')).toBe(false)
   })
 
   it('falls back to heuristics with an actionable message when undeclared', async () => {

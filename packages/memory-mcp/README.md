@@ -14,9 +14,10 @@ vault's tools (`search_memory`, `store_*`, `export_memories`, `get_profile`,
 dsh plugin --profile web add @luisarg/memory-mcp
 ```
 
-`uv` on PATH is recommended but not required: the bundled `launcher.mjs` runs the server with
-`uv run` when uv is present and falls back to a pip-managed venv (`python3 -m venv` +
-`pip install -r requirements.txt`, network on first boot) when it is not.
+`uv` on PATH is recommended but not required: the bundled `launcher.mjs` runs
+`uv sync --locked` and then `uv run --no-sync` when uv preflight succeeds, and falls back to a
+serialized pip-managed `.venv-pip` (`python3 -m venv` + `pip install -r requirements.txt`; network
+on first boot) when uv is missing or preflight fails.
 
 ## Skills
 

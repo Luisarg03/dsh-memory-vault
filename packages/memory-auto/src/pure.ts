@@ -7,7 +7,7 @@
  */
 
 import { readFile } from "node:fs/promises";
-import { existsSync, readdirSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, basename, dirname, isAbsolute } from "node:path";
 
@@ -78,13 +78,13 @@ export function isSupportedVersion(version: string): boolean {
 
 /**
  * Parse a `Memory project: <key>` declaration from AGENTS.md text.
- * Returns the trimmed key, or null when absent/empty.
+ * The value after the delimiter is returned verbatim (no trimming): keys
+ * must be canonical, so surrounding whitespace is a rejected key, not a typo
+ * the parser silently repairs.
  */
 export function parseMemoryProjectDeclaration(text: string): string | null {
-  const m = text.match(/^\s*Memory project:\s*(.+?)\s*$/m);
-  if (!m) return null;
-  const key = (m[1] ?? "").trim();
-  return key ? key : null;
+  const m = text.match(/^[ \t]*Memory project:[ \t]*(.*)$/m);
+  return m?.[1] ?? null;
 }
 
 /**
@@ -99,16 +99,25 @@ export function defaultVaultPath(config?: string): string {
   return join(homedir(), ".memories");
 }
 
-/** True when `key` (nested `org/repo` supported) exists under the vault. */
+/** One canonical vault project key, matching `store.py` byte for byte. */
+export function isValidProjectKeySyntax(key: string): boolean {
+  return typeof key === "string" && !/[\\\p{Cc}]/u.test(key)
+    && key.split("/").every((part) => part && part !== "." && part !== ".."
+      && !/^[A-Za-z]:|^\p{White_Space}|\p{White_Space}$/u.test(part));
+}
+
+/** True when `key` (nested `org/repo` supported) exists as a real directory under the vault. */
 export function verifyProjectKey(vaultPath: string, key: string): boolean {
-  const trimmed = key.trim();
-  if (!trimmed) return false;
-  // Containment: reject traversal (`..`) and absolute segments before join,
-  // so a declared key can never point outside `<vault>/projects`.
-  if (trimmed.split(/[\\/]/).includes("..")) return false;
-  if (trimmed.startsWith("/") || /^[a-zA-Z]:[\\/]/.test(trimmed)) return false;
+  if (!isValidProjectKeySyntax(key)) return false;
+  // The configured vault root is trusted; its children must be real dirs.
   try {
-    return existsSync(join(vaultPath, "projects", trimmed));
+    let current = vaultPath;
+    if (!statSync(current).isDirectory()) return false;
+    for (const segment of ["projects", ...key.split("/")]) {
+      current = join(current, segment);
+      if (!lstatSync(current).isDirectory()) return false;
+    }
+    return true;
   } catch {
     return false;
   }
@@ -117,7 +126,9 @@ export function verifyProjectKey(vaultPath: string, key: string): boolean {
 /** Best-effort list of vault project keys (for actionable error messages). */
 export function listVaultProjects(vaultPath: string): string[] {
   try {
-    return readdirSync(join(vaultPath, "projects"), { withFileTypes: true })
+    const projects = join(vaultPath, "projects");
+    if (!lstatSync(projects).isDirectory()) return [];
+    return readdirSync(projects, { withFileTypes: true })
       .filter((e) => e.isDirectory())
       .map((e) => e.name);
   } catch {
@@ -145,8 +156,35 @@ export async function resolveProjectKey(
   opts: { vaultPath?: string; configuredProject?: string } = {},
 ): Promise<ProjectResolution> {
   const vaultPath = opts.vaultPath ?? defaultVaultPath();
-  const configured = opts.configuredProject?.trim();
-  if (configured) {
+  if (!cwd || !isAbsolute(cwd)) {
+    return {
+      key: "",
+      source: "heuristic",
+      verified: false,
+      message: `working directory ${JSON.stringify(cwd)} is not an absolute path; capture blocked`,
+    };
+  }
+  try {
+    if (!statSync(cwd).isDirectory()) {
+      return {
+        key: "",
+        source: "heuristic",
+        verified: false,
+        message: `working directory ${cwd} is not a directory; capture blocked`,
+      };
+    }
+  } catch {
+    return {
+      key: "",
+      source: "heuristic",
+      verified: false,
+      message: `working directory ${cwd} does not exist; capture blocked`,
+    };
+  }
+  // Configured/declared values are never trimmed: the delimiter parser already
+  // separates the declaration; whitespace in the value is part of the key.
+  const configured = opts.configuredProject;
+  if (configured !== undefined) {
     const verified = verifyProjectKey(vaultPath, configured);
     return {
       key: configured,
@@ -165,7 +203,7 @@ export async function resolveProjectKey(
     if (existsSync(candidate)) {
       try {
         const declared = parseMemoryProjectDeclaration(await readFile(candidate, "utf-8"));
-        if (declared) {
+        if (declared !== null) {
           const verified = verifyProjectKey(vaultPath, declared);
           return {
             key: declared,
@@ -183,6 +221,8 @@ export async function resolveProjectKey(
     }
     const parent = dirname(dir);
     if (parent === dir) break;
+    // Only a real directory above the cwd may contribute an AGENTS.md.
+    if (!existsSync(dir)) break;
     dir = parent;
   }
   const fallback = await resolveProjectName(cwd);
@@ -386,10 +426,17 @@ export function buildExtractionPrompt(
   transcript: string,
   contextFiles: DigestContextFiles = {},
   tagCatalog: TagCatalogEntry[] = [],
+  omissionNote = "",
 ): { system: string; user: string } {
   const sysParts: string[] = [
     'You are an assistant that extracts durable knowledge from a session transcript.',
   ]
+  if (omissionNote.trim()) {
+    sysParts.push(
+      `Omission notice: ${omissionNote.trim()}`,
+      'Do not assume the omitted parts contain nothing; extract only from what is visible here.',
+    )
+  }
   if (contextFiles.criticalFacts?.trim()) {
     sysParts.push(`Always-loaded context: CRITICAL_FACTS.md\n${contextFiles.criticalFacts.trim()}`)
   }
@@ -429,20 +476,25 @@ export function buildExtractionPrompt(
   }
 }
 
-/**
- * Split an oversized transcript into overlapping chunks (mirrors the legacy
- * digest script: 25k chars per chunk, 1k overlap, at most `cap` chunks).
- */
-export function chunkTranscript(text: string, maxLen = 50_000, chunkSize = 25_000, overlap = 1_000, cap = 3): string[] {
-  if (text.length <= maxLen) return [text]
-  const chunks: string[] = []
-  let i = 0
-  while (i < text.length) {
-    chunks.push(text.slice(i, i + chunkSize))
-    i += chunkSize - overlap
-    if (chunks.length >= cap) break
+const CHUNK_SIZE = 25_000
+const CHUNK_STEP = 24_000
+const TRANSCRIPT_CAP = CHUNK_SIZE + 2 * CHUNK_STEP
+
+/** Preserve the opening and latest work in at most three overlapping chunks. */
+export function transcriptChunks(text: string): { chunks: string[]; omittedChars: number } {
+  let omittedChars = 0
+  if (text.length > TRANSCRIPT_CAP) {
+    const marker = '\n\n[... middle of transcript omitted ...]\n\n'
+    const keep = Math.floor((TRANSCRIPT_CAP - marker.length) / 2)
+    omittedChars = text.length - 2 * keep
+    text = `${text.slice(0, keep)}${marker}${text.slice(-keep)}`
   }
-  return chunks
+  if (text.length <= 50_000) return { chunks: [text], omittedChars }
+  const chunks = []
+  for (let start = 0; ; start += CHUNK_STEP) {
+    chunks.push(text.slice(start, start + CHUNK_SIZE))
+    if (start + CHUNK_SIZE >= text.length) return { chunks, omittedChars }
+  }
 }
 
 /** Best-effort repair of common LLM JSON output; returns parsed value or null. */
@@ -534,10 +586,6 @@ export function validateEntries(payload: unknown): ValidEntry[] {
   return valid
 }
 
-// The full hook wiring is exposed for testing; the actual OpenCode integration
-// is done in `register.ts` (the entry point the OpenCode runtime loads via
-// package.json "main"). This module intentionally has no default export:
-// opencode 1.18.x only loads plugin modules with a single export.
 export const __testing = {
   createSessionState,
   isSupportedVersion,
@@ -545,6 +593,8 @@ export const __testing = {
   resolveProjectKey,
   parseMemoryProjectDeclaration,
   verifyProjectKey,
+  isValidProjectKeySyntax,
+  transcriptChunks,
   formatTagCatalog,
   idleCheckpoint,
   compactingCheckpoint,

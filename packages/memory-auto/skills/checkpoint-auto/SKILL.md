@@ -36,6 +36,12 @@ LLM service (`ctx.llm` — the credentials the session already uses, no external
 stored keys) over the transcript and writes the resulting entries. Its activity shows up
 as `[memory-auto] …` lines.
 
+Capture uses a verified local project. A workspace change after activity, remote host,
+or mixed session history pauses capture; start a fresh session in the destination project.
+Idle and closure do not digest the same range twice. For long transcripts the digest keeps
+the opening and latest work and reports omissions. Unload gives pending captures up to
+four seconds; forced process termination may still lose a pending capture.
+
 ## Duplicate avoidance
 
 Automatic and manual capture write to the same vault. Always search before writing — that

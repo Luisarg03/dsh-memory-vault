@@ -11,8 +11,9 @@
       config:
         serverName: memory
         transport: stdio
-        # launcher.mjs (bundled with the server): `uv run` when uv is on PATH,
-        # else a pip-managed .venv (python3 -m venv + pip install -r requirements.txt)
+        # launcher.mjs (bundled with the server): `uv sync --locked` then
+        # `uv run --no-sync` when uv preflight succeeds, else a pip-managed .venv-pip
+        # (python3 -m venv + pip install -r requirements.txt)
         command: !!js process.execPath
         args: [!!js "(process.env.DSH_MEMORY_SERVER_DIR ?? dshHomePath('memory-vault-server')) + '/launcher.mjs'"]
         env:

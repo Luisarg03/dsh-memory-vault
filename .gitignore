@@ -16,6 +16,10 @@ dist/
 __pycache__/
 *.pyc
 .venv/
+.venv-pip/
+.venv-pip.lock
+.venv-pip.repair/
+.venv-pip.old/
 
 # os
 .DS_Store

@@ -1,6 +1,6 @@
 {
   "name": "@luisarg/memory-mcp",
-  "version": "0.3.2",
+  "version": "0.4.0",
   "type": "module",
   "description": "DSH MCP client for the memory vault",
   "license": "MIT",

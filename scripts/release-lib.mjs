@@ -49,14 +49,19 @@ export function versionProblems(files) {
   return problems
 }
 
+/** Only these runtime and maintenance assets ship from the Python server. */
+export const SERVER_FILES = [
+  '__init__.py', 'cli.py', 'launcher.mjs', 'mcp-servers.json', 'pip_bootstrap.py',
+  'pyproject.toml', 'rebuild_index.py', 'registry.py', 'requirements.txt', 'server.py',
+  'store.py', 'tags.py', 'uv.lock', 'vault_ops.py',
+]
+const SERVER_TARBALL_FILES = new Set(SERVER_FILES.map(file => `package/server/${file}`))
+
 /** Files every published tarball must contain. */
 export const REQUIRED_TARBALL_FILES = [
   'package/package.json',
   'package/LICENSE',
-  'package/server/server.py',
-  'package/server/store.py',
-  'package/server/requirements.txt',
-  'package/server/mcp-servers.json',
+  ...SERVER_TARBALL_FILES,
 ]
 
 /** Plus: a DSH package's build output, patch and vault starter. */
@@ -64,7 +69,6 @@ export const REQUIRED_DSH_FILES = [
   ...REQUIRED_TARBALL_FILES,
   'package/cordis.patch.yml',
   'package/dist/index.js',
-  'package/server/launcher.mjs',
   'package/vault/type-registry.yaml',
 ]
 
@@ -102,6 +106,8 @@ export function dirForTarballName(fileName) {
 const FORBIDDEN = [
   /(^|\/)__pycache__(\/|$)/,
   /(^|\/)\.venv(\/|$)/,
+  /(^|\/)\.venv-pip(\/|$)/,
+  /(^|\/)\.venv-pip\.(lock|repair|old)(\/|$)/,
   /(^|\/)node_modules(\/|$)/,
   /(^|\/)\.env(\.|$|\/)/,
   /\.db(-wal|-shm)?$/,
@@ -119,7 +125,10 @@ export function tarballProblems(files, dir = 'packages/memory-mcp') {
     if (!set.has(required)) problems.push(`missing required file: ${required}`)
   }
   for (const file of files) {
-    if (FORBIDDEN.some((re) => re.test(file))) problems.push(`forbidden path in tarball: ${file}`)
+    if (FORBIDDEN.some((re) => re.test(file)) ||
+      (file.startsWith('package/server/') && !SERVER_TARBALL_FILES.has(file))) {
+      problems.push(`forbidden path in tarball: ${file}`)
+    }
   }
   // A tarball far below this means the bundling step silently no-op'd; 0.1.0
   // shipped 7 files that way and nothing caught it. Adapters carry no dist/ or
