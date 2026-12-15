@@ -7,7 +7,7 @@ crash cannot leave a stale lock. Bootstrap children inherit the lock descriptor
 while they run, so an orphaned venv/pip command finishes before the next
 launcher mutates the same environment.
 
-Exit 0 means `.venv-pip` exists and imports the server dependencies. All
+Exit 0 means `.venv-pip` matches the current requirements and imports the server dependencies. All
 diagnostics go to stderr; stdout is reserved for the MCP server.
 
 Bootstrap commands are bounded (``PIP_TIMEOUT`` / ``VENV_TIMEOUT``) so an
@@ -197,11 +197,14 @@ def bootstrap(
             # Recheck only after holding the lock: a waiter always sees the
             # finished work of the previous holder.
             python = venv_python(dir_path, platform)
-            if deps_ok(python, fd):
+            requirements = (dir_path / "requirements.txt").read_bytes()
+            installed = dir_path / VENV_NAME / ".memory-requirements.txt"
+            if installed.is_file() and installed.read_bytes() == requirements and deps_ok(python, fd):
                 return 0
             if python_runs(python, fd):
-                log("pip venv missing deps — pip install -r requirements.txt")
+                log("refreshing pip venv dependencies from requirements.txt")
                 if _pip_install(python, dir_path, fd, pip_timeout) == 0 and deps_ok(python, fd):
+                    installed.write_bytes(requirements)
                     return 0
                 log(f"pip install failed or timed out — replacing broken {VENV_NAME}")
             elif python.is_file():
@@ -211,8 +214,6 @@ def bootstrap(
             python = ensure_venv(dir_path, fd, platform, timeout=venv_timeout)
             if python is None:
                 return 1
-            if deps_ok(python, fd):
-                return 0
             log("pip venv missing deps — pip install -r requirements.txt")
             pip_code = _pip_install(python, dir_path, fd, pip_timeout)
             if pip_code != 0:
@@ -221,6 +222,7 @@ def bootstrap(
             if not deps_ok(python, fd):
                 log("pip install finished but dependencies still cannot be imported")
                 return 1
+            installed.write_bytes(requirements)
             return 0
         finally:
             _unlock(fd)

@@ -313,6 +313,17 @@ describe.skipIf(!POSIX || !REAL_PYTHON)('vault server launcher — isolated fake
     expect(ev.match(/^\["pip"/gm)?.length).toBe(1)
   })
 
+  it('refreshes an importable pip venv when the bundled requirements change', async () => {
+    const env = makeEnv({ uv: null })
+    expect((await collect(spawnLauncher(env))).code).toBe(0)
+    writeFileSync(join(env.dir, 'requirements.txt'), 'mcp>=2.2.0,<3\nPyYAML>=6.0\n')
+    expect((await collect(spawnLauncher(env))).code).toBe(0)
+    expect((await collect(spawnLauncher(env))).code).toBe(0)
+    const events = readFileSync(join(env.dir, 'bootstrap-events.log'), 'utf8')
+    expect(events.match(/^venv /gm)?.length).toBe(1)
+    expect(events.match(/^\["pip"/gm)?.length).toBe(2)
+  })
+
   it('recovers from a pip failure on the next run without spawning a server', async () => {
     const env = makeEnv({ uv: null })
     writeFileSync(join(env.dir, 'pip-fail'), '1')

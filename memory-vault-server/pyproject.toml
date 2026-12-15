@@ -4,7 +4,9 @@ version = "0.1.0"
 description = "MCP server (SQLite FTS5 + markdown OKF) for dsh-memory-vault"
 requires-python = ">=3.11"
 dependencies = [
-    "mcp>=1.2.0",
+    "mcp>=2.2.0,<3",
+    # Security floor for MCP's transitive tracing dependency (also used by pip).
+    "opentelemetry-api>=1.45.2",
     "PyYAML>=6.0",
 ]
 
