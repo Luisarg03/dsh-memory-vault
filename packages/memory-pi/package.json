@@ -1,6 +1,6 @@
 {
   "name": "@luisarg/memory-pi",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "type": "module",
   "description": "PI package: registers the memory vault MCP server and its skills",
   "license": "MIT",

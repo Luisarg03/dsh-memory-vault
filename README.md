@@ -36,14 +36,14 @@ derived from it.
 
 ## Install
 
-Use plugin version **0.4.0** for DSH **0.3.0-rc.2 or newer in the 0.3 series**.
+Use plugin version **0.5.0** for DSH **0.3.0-rc.2 or newer in the 0.3 series**.
 For DSH 0.2, stay on plugin version **0.3.1**. No version exemptions are needed.
 
 **Install from npm:**
 
 ```sh
 # 1. install both plugins (npm, prebuilt — no build approvals, no repo clone)
-dsh plugin --profile web add @luisarg/memory-mcp@0.4.0 @luisarg/memory-auto@0.4.0
+dsh plugin --profile web add @luisarg/memory-mcp@0.5.0 @luisarg/memory-auto@0.5.0
 
 # 2. launch — first boot installs the vault server under $DSH_HOME (~/.dsh by
 #    default) and the vault starter at ~/.memories, automatically
@@ -75,7 +75,7 @@ pnpm build
 mkdir -p dist/releases
 pnpm -C packages/memory-mcp pack --pack-destination "$PWD/dist/releases"
 pnpm -C packages/memory-auto pack --pack-destination "$PWD/dist/releases"
-dsh plugin --profile web add "$PWD/dist/releases/luisarg-memory-mcp-0.4.0.tgz" "$PWD/dist/releases/luisarg-memory-auto-0.4.0.tgz"
+dsh plugin --profile web add "$PWD/dist/releases/luisarg-memory-mcp-0.5.0.tgz" "$PWD/dist/releases/luisarg-memory-auto-0.5.0.tgz"
 ```
 
 Keep the local tarballs for subsequent package operations. Installing the repo root
@@ -94,7 +94,7 @@ by GitHub OIDC without a publish token. What runs before an artifact ships is in
 | `memory-mcp` | MCP stdio client: spawns the vault server, exposes its tools and the `brain` / `checkpoint` skills | `@luisarg/memory-mcp` |
 | `memory-auto` | Session hooks + in-process digest, and the `checkpoint-auto` skill | `@luisarg/memory-auto` |
 | `memory-pi` | PI adapter: registers the `memory-server` MCP entry + skills (`pi install npm:@luisarg/memory-pi`) | `@luisarg/memory-pi` |
-| `memory-opencode` | opencode adapter: plugin registers the MCP entry + skills (`opencode plugin -g`) | `@luisarg/memory-opencode` |
+| `memory-opencode` | OpenCode V2 adapter: registers the MCP entry + skills (`opencode plugin add`) | `@luisarg/memory-opencode` |
 | `memory-vault-server/` | Python MCP server: SQLite FTS5 + Markdown OKF | — |
 | `memory-vault/` | Vault starter: templates + type registry + tag vocabulary | — |
 | `scripts/digest_session.py` | Optional standalone digest CLI (not used by the plugins) | — |
@@ -213,28 +213,53 @@ hand-writing the client config, install the adapter package for your client — 
 `memory-server` MCP entry and the skills itself:
 
 ```sh
-opencode plugin -g @luisarg/memory-opencode   # opencode: mcp `memory-server` + skills
-pi install npm:@luisarg/memory-pi             # PI: mcp.json entry (via extension) + skills
+opencode plugin add @luisarg/memory-opencode   # OpenCode V2: MCP `memory-server` + skills
+pi install npm:@luisarg/memory-pi              # PI: mcp.json entry (via extension) + skills
 ```
 
+The OpenCode adapter targets **OpenCode V2** (verified with 2.6.6). If you already installed
+it in V2, run `opencode plugin update @luisarg/memory-opencode`. On OpenCode V1, pin the
+adapter to `@luisarg/memory-opencode@0.4.0`. Automatic capture is a DSH feature;
+use the bundled `checkpoint` skill for manual capture in OpenCode.
+
 Both adapters read the canonical server spec bundled at `<pkg>/server/mcp-servers.json` — one
-flat `memory-server` entry — and translate it to their client's dialect: opencode needs the
+flat `memory-server` entry — and translate it to their client's dialect: OpenCode needs the
 `environment` key and a shell-free argv array, PI takes `command` + `args` + `env`. Tool names
-follow each client's convention (`memory-server_*` in opencode, `mcp__memory-server__*` in PI).
+follow each client's convention (`memory-server_*` in OpenCode, `mcp__memory-server__*` in PI).
 `uv` must be on PATH for the adapters (same as the manual config below).
 
-An existing config wins in both clients: opencode keeps a `memory-server` you declared yourself,
+An existing config wins in both clients: OpenCode keeps a `memory-server` you declared yourself,
 and a homonymous server in PI's `mcp.json` takes precedence over the extension-registered one.
 For a custom vault, declare your own entry with `MEMORY_PATH` — the shared default is
 `~/.memories`.
 
-> Prefer to configure by hand? The manual shapes still work: in opencode the key must be
-> **`environment`** (`env` is silently ignored and the server falls back to the default vault),
-> and the plugin skills are a DSH feature that does **not** travel over MCP — copy the
-> `SKILL.md` files into a directory the client reads, rename the tool prefix and the server name
-> (`mcp__memory__*` with the server called `memory` → `memory-server_*` with the server called
-> `memory-server` in opencode, → `mcp__memory-server__*` with the server called
-> `memory-server` in PI). The adapter packages do both for you.
+For manual OpenCode V2 setup, put this in `opencode.json(c)`. Keep `codemode: false`
+if you want the bundled skills to use your `memory-server` entry:
+
+```jsonc
+{
+  "mcp": {
+    "servers": {
+      "memory-server": {
+        "type": "local",
+        "command": ["uv", "run", "--directory", "/absolute/path/to/memory-vault-server", "python", "server.py"],
+        "environment": { "MEMORY_PATH": "/absolute/path/to/.memories" },
+        "codemode": false
+      }
+    }
+  }
+}
+```
+
+MCP does not transfer the `SKILL.md` files. Without an adapter, copy them into a directory
+the client reads and change the DSH tool prefix `mcp__memory__` to `memory-server_` for
+OpenCode or `mcp__memory-server__` for PI.
+
+The optional `scripts/digest_session.py` also uses OpenCode V2. It sends a stateless
+request through OpenCode's experimental text generation API, using the repository's
+default model or a `--model provider/model[#variant]` override. The selected model and
+provider must be available in the OpenCode server's base configuration; the generation
+endpoint does not load provider definitions from the project.
 
 ## Development
 

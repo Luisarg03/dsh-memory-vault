@@ -9,7 +9,7 @@ overrides:
   '@deepseek-ai/schemastery': 3.20.0
   zod: 4.6.7
   undici: 8.12.2
-  vite: 7.3.7
+  vite: 7.3.8
   cross-spawn: 7.1.1
   ws: 8.23.0
 
@@ -30,11 +30,11 @@ importers:
         specifier: ^7.0.2
         version: 7.0.2
       vite:
-        specifier: 7.3.7
-        version: 7.3.7(@types/node@26.6.4)(jiti@2.7.0)(yaml@2.9.1)
+        specifier: 7.3.8
+        version: 7.3.8(@types/node@26.6.4)(jiti@2.7.0)(yaml@2.9.1)
       vitest:
         specifier: ^5.0.5
-        version: 5.0.5(@types/node@26.6.4)(vite@7.3.7(@types/node@26.6.4)(jiti@2.7.0)(yaml@2.9.1))
+        version: 5.0.5(@types/node@26.6.4)(vite@7.3.8(@types/node@26.6.4)(jiti@2.7.0)(yaml@2.9.1))
 
   packages/memory-auto:
     dependencies:
@@ -74,7 +74,7 @@ importers:
         version: 7.0.2
       vitest:
         specifier: ^5.0.5
-        version: 5.0.5(@types/node@26.6.4)(vite@7.3.7(@types/node@26.6.4)(jiti@2.7.0)(yaml@2.9.1))
+        version: 5.0.5(@types/node@26.6.4)(vite@7.3.8(@types/node@26.6.4)(jiti@2.7.0)(yaml@2.9.1))
 
   packages/memory-mcp:
     dependencies:
@@ -102,13 +102,17 @@ importers:
         version: 7.0.2
       vitest:
         specifier: ^5.0.5
-        version: 5.0.5(@types/node@26.6.4)(vite@7.3.7(@types/node@26.6.4)(jiti@2.7.0)(yaml@2.9.1))
+        version: 5.0.5(@types/node@26.6.4)(vite@7.3.8(@types/node@26.6.4)(jiti@2.7.0)(yaml@2.9.1))
 
   packages/memory-opencode:
+    dependencies:
+      yaml:
+        specifier: ^2.4.2
+        version: 2.9.1
     devDependencies:
       vitest:
         specifier: ^5.0.5
-        version: 5.0.5(@types/node@26.6.4)(vite@7.3.7(@types/node@26.6.4)(jiti@2.7.0)(yaml@2.9.1))
+        version: 5.0.5(@types/node@26.6.4)(vite@7.3.8(@types/node@26.6.4)(jiti@2.7.0)(yaml@2.9.1))
 
   packages/memory-pi:
     dependencies:
@@ -118,7 +122,7 @@ importers:
     devDependencies:
       vitest:
         specifier: ^5.0.5
-        version: 5.0.5(@types/node@26.6.4)(vite@7.3.7(@types/node@26.6.4)(jiti@2.7.0)(yaml@2.9.1))
+        version: 5.0.5(@types/node@26.6.4)(vite@7.3.8(@types/node@26.6.4)(jiti@2.7.0)(yaml@2.9.1))
 
 packages:
 
@@ -1101,7 +1105,7 @@ packages:
     resolution: {integrity: sha512-xLL3lkDegJZw+MGoGaCCsFayDZthGgpAtr3Vziyfc4p7xH89K7KRPcRBBh/kEYm0Aqkt5DtTmkYpBtRV/FrHZg==}
     peerDependencies:
       msw: ^2.4.9 || ^3.0.0
-      vite: 7.3.7
+      vite: 7.3.8
     peerDependenciesMeta:
       msw:
         optional: true
@@ -1738,8 +1742,8 @@ packages:
     resolution: {integrity: sha512-sXMwN6DMHeouPfCxkxWkKAmxphWKEenHYY5H1nIBzU3PmDsmJp6kBXJdshjVdpMZuWCmL9SH7KFRx29AylpP6g==}
     engines: {node: '>=18.12.0'}
 
-  vite@7.3.7:
-    resolution: {integrity: sha512-AHEzTORMbi7/7aXp7w7KZ5+DCUdSeLsJz0grY8xHpc9DHdYb0vQu6DqJfm2tOw3gDExNgPgnJTXxM6syYFHaCA==}
+  vite@7.3.8:
+    resolution: {integrity: sha512-3tTi78MAKhVk9h+YZVXMQ8POmneJuE97QUPAWtJghHzhH7BAyiqQOC2KZh1DWOsu/USB2cRXhznPByaabvYXfw==}
     engines: {node: ^20.19.0 || >=22.12.0}
     hasBin: true
     peerDependencies:
@@ -1794,7 +1798,7 @@ packages:
       '@vitest/ui': 5.0.5
       happy-dom: '*'
       jsdom: '*'
-      vite: 7.3.7
+      vite: 7.3.8
     peerDependenciesMeta:
       '@edge-runtime/vm':
         optional: true
@@ -2709,14 +2713,14 @@ snapshots:
   '@typescript/typescript-win32-x64@7.0.2':
     optional: true
 
-  '@vitest/mocker@5.0.5(vite@7.3.7(@types/node@26.6.4)(jiti@2.7.0)(yaml@2.9.1))':
+  '@vitest/mocker@5.0.5(vite@7.3.8(@types/node@26.6.4)(jiti@2.7.0)(yaml@2.9.1))':
     dependencies:
       '@jridgewell/trace-mapping': 0.3.31
       '@vitest/spy': 5.0.5
       estree-walker: 3.0.3
       magic-string: 1.4.3
     optionalDependencies:
-      vite: 7.3.7(@types/node@26.6.4)(jiti@2.7.0)(yaml@2.9.1)
+      vite: 7.3.8(@types/node@26.6.4)(jiti@2.7.0)(yaml@2.9.1)
 
   '@vitest/spy@5.0.5': {}
 
@@ -3275,7 +3279,7 @@ snapshots:
 
   verkit@0.4.0: {}
 
-  vite@7.3.7(@types/node@26.6.4)(jiti@2.7.0)(yaml@2.9.1):
+  vite@7.3.8(@types/node@26.6.4)(jiti@2.7.0)(yaml@2.9.1):
     dependencies:
       esbuild: 0.28.2
       fdir: 6.5.0(picomatch@4.0.7)
@@ -3289,10 +3293,10 @@ snapshots:
       jiti: 2.7.0
       yaml: 2.9.1
 
-  vitest@5.0.5(@types/node@26.6.4)(vite@7.3.7(@types/node@26.6.4)(jiti@2.7.0)(yaml@2.9.1)):
+  vitest@5.0.5(@types/node@26.6.4)(vite@7.3.8(@types/node@26.6.4)(jiti@2.7.0)(yaml@2.9.1)):
     dependencies:
       '@types/chai': 5.2.3
-      '@vitest/mocker': 5.0.5(vite@7.3.7(@types/node@26.6.4)(jiti@2.7.0)(yaml@2.9.1))
+      '@vitest/mocker': 5.0.5(vite@7.3.8(@types/node@26.6.4)(jiti@2.7.0)(yaml@2.9.1))
       chai: 6.3.0
       es-module-lexer: 2.3.2
       expect-type: 1.4.0
@@ -3303,7 +3307,7 @@ snapshots:
       tinybench: 6.2.2
       tinyexec: 1.3.1
       tinyglobby: 0.2.17
-      vite: 7.3.7(@types/node@26.6.4)(jiti@2.7.0)(yaml@2.9.1)
+      vite: 7.3.8(@types/node@26.6.4)(jiti@2.7.0)(yaml@2.9.1)
       why-is-node-running: 3.2.1
     optionalDependencies:
       '@types/node': 26.6.4

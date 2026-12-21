@@ -1,6 +1,6 @@
 // Shared logic for the opencode adapter. Reads the canonical MCP server spec
 // that ships inside this package (<pkg>/server/mcp-servers.json) and resolves
-// it to opencode's `mcp.<name>` shape: a "local" server whose command is an
+// it to OpenCode V2's `mcp.servers.<name>` shape: a "local" server whose command is an
 // argv array (spawned without a shell — no ~ expansion, so everything here is
 // resolved to absolute paths) and whose env block is called `environment`.
 import { readFileSync } from 'node:fs'
@@ -40,7 +40,8 @@ export function buildMcpEntry(entry, { serverDir, env = process.env }) {
   return {
     type: 'local',
     command: [resolveVars(entry.command, vars), ...entry.args.map((arg) => resolveVars(String(arg), vars))],
-    enabled: true,
+    // The bundled skills call the server's individual MCP tools by name.
+    codemode: false,
     environment: Object.fromEntries(
       Object.entries(entry.env ?? {}).map(([key, value]) => [key, resolveVars(String(value), vars)]),
     ),
