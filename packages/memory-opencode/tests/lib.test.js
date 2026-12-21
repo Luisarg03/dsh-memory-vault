@@ -1,10 +1,10 @@
-// Adapter logic tests: the spec → opencode transformation and the config hook's
+// Adapter logic tests: the spec → OpenCode transformation and the plugin's
 // "don't clobber the user" behaviour. Run against the bundled server/
 // (`pnpm bundle` first); CI builds before testing.
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
-import { MemoryOpenCode } from '../index.js'
+import plugin from '../index.js'
 import { buildMcpEntry, loadSpec, resolveVars, SERVER_NAME } from '../lib.js'
 
 const PKG_DIR = fileURLToPath(new URL('..', import.meta.url))
@@ -32,7 +32,7 @@ describe('buildMcpEntry', () => {
     expect(mcp).toEqual({
       type: 'local',
       command: ['uv', 'run', '--directory', '/pkg/server', 'python', 'server.py'],
-      enabled: true,
+      codemode: false,
       environment: { MEMORY_PATH: '/home/u/.memories' },
     })
   })
@@ -61,44 +61,59 @@ describe('loadSpec', () => {
   })
 })
 
-describe('config hook', () => {
-  const hook = async () => (await MemoryOpenCode()).config
+describe('OpenCode V2 plugin', () => {
+  async function setup({ servers = new Map(), skills = new Map() } = {}) {
+    const editor = {
+      get: (id) => skills.get(id),
+      list: () => [...skills.values()],
+      add: (skill) => skills.set(skill.id, skill),
+    }
+    await plugin.setup({
+      mcp: { transform: async (apply) => apply(servers) },
+      skill: {
+        transform: async (apply) => {
+          apply(editor)
+          apply(editor)
+        },
+      },
+    })
+    return { servers, skills }
+  }
 
   it('injects the server when the user declared none', async () => {
-    const input = {}
-    await (await hook())(input)
+    const { servers } = await setup()
+    const server = servers.get(SERVER_NAME)
 
-    expect(input.mcp[SERVER_NAME].type).toBe('local')
-    expect(input.mcp[SERVER_NAME].command[0]).toBe('uv')
-    expect(input.mcp[SERVER_NAME].command).toContain(SERVER_DIR)
-    expect(input.mcp[SERVER_NAME].environment.MEMORY_PATH).toBe(`${process.env.HOME ?? ''}/.memories`)
+    expect(server.type).toBe('local')
+    expect(server.command[0]).toBe('uv')
+    expect(server.command).toContain(SERVER_DIR)
+    expect(server.codemode).toBe(false)
+    expect(server.environment.MEMORY_PATH).toBe(`${process.env.HOME ?? ''}/.memories`)
   })
 
-  it('keeps the user\'s own memory-server entry untouched', async () => {
-    const input = { mcp: { [SERVER_NAME]: { type: 'remote', url: 'http://mine' } } }
-    await (await hook())(input)
-    expect(input.mcp[SERVER_NAME]).toEqual({ type: 'remote', url: 'http://mine' })
+  it('keeps the user\'s own disabled memory-server entry untouched', async () => {
+    const userServer = { type: 'remote', url: 'http://mine', disabled: true }
+    const { servers } = await setup({ servers: new Map([[SERVER_NAME, userServer]]) })
+    expect(servers.get(SERVER_NAME)).toBe(userServer)
   })
 
-  it('appends the bundled skills dir once, idempotently', async () => {
-    const input = { skills: ['/user/skills'] }
-    await (await hook())(input)
-    await (await hook())(input)
-
-    expect(input.skills).toEqual(['/user/skills', join(PKG_DIR, 'skills')])
+  it('registers the bundled Markdown with descriptions and direct MCP tool names', async () => {
+    const { skills } = await setup()
+    expect([...skills.keys()]).toEqual(['brain', 'checkpoint', 'checkpoint-auto'])
+    for (const [name, skill] of skills) {
+      expect(skill.name).toBe(name)
+      expect(skill.path).toBe(join(PKG_DIR, 'skills', name, 'SKILL.md'))
+      expect(skill.description).toMatch(/\S/)
+      expect(skill.content).not.toMatch(/^---\r?\n/)
+    }
+    expect(skills.get('brain').content).toContain('memory-server_')
+    expect(skills.get('checkpoint').content).toContain('memory-server_')
   })
 
-  it('handles the resolved { paths } shape other plugins produce', async () => {
-    const input = { skills: { paths: ['/user/skills'] } }
-    await (await hook())(input)
-    await (await hook())(input)
-
-    expect(input.skills.paths).toEqual(['/user/skills', join(PKG_DIR, 'skills')])
-  })
-
-  it('creates the skills entry when the user declared none', async () => {
-    const input = {}
-    await (await hook())(input)
-    expect(input.skills).toEqual([join(PKG_DIR, 'skills')])
+  it('keeps a user skill with the same name and a different ID', async () => {
+    const userSkill = { id: 'my-brain', name: 'brain', content: 'My skill' }
+    const { skills } = await setup({ skills: new Map([[userSkill.id, userSkill]]) })
+    expect([...skills.keys()]).toEqual(['my-brain', 'checkpoint', 'checkpoint-auto'])
+    expect(skills.get('my-brain')).toBe(userSkill)
   })
 })

@@ -29,8 +29,12 @@ from datetime import datetime, timezone
 from io import StringIO
 from pathlib import Path
 from typing import Any, Callable, Protocol, TextIO
+from urllib.parse import urlencode
 
-from memory_server.store import MemoryStore, _first_non_heading_line, _extraction_types
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT / "memory-vault-server"))
+from cli import get_memory_path
+from store import MemoryStore, _first_non_heading_line, _extraction_types
 
 try:
     import fcntl
@@ -246,44 +250,15 @@ class LLMClient(Protocol):
 
 
 class OpenCodeRunError(RuntimeError):
-    """`opencode run` failed (nonzero exit, timeout, or unusable output)."""
-
-
-def _assistant_text_from_events(stdout: str) -> str:
-    """Extract the assistant's text parts from `--format json` NDJSON events.
-
-    Each line is one event; text parts have top-level ``type == "text"`` with
-    ``part.type == "text"`` and the content in ``part.text`` (verified against
-    the CLI's `--format json` output). Malformed lines are skipped.
-    """
-    parts: list[str] = []
-    for line in stdout.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        part = event.get("part")
-        if (
-            event.get("type") == "text"
-            and isinstance(part, dict)
-            and part.get("type") == "text"
-            and isinstance(part.get("text"), str)
-        ):
-            parts.append(part["text"])
-    return "\n".join(parts)
+    """The OpenCode API request failed or returned unusable output."""
 
 
 class OpenCodeLLMClient:
-    """Delegates the LLM call to the opencode CLI (headless `run`).
+    """Generate text with OpenCode V2 without creating a session or using tools.
 
-    The project stores no credentials and no model configuration: opencode
-    resolves auth, provider routing, and the default model from its own
-    config. The optional ``LLM_MODEL`` value is passed through as
-    ``-m provider/model`` when set. Retries on transient failures (nonzero
-    exit, timeout, empty output, unparseable JSON) with jittered backoff.
+    The CLI handles service discovery and authentication. Use the project's
+    default model unless a ``provider/model[#variant]`` is specified. Retry
+    failed requests and unparseable output with jittered backoff.
     """
 
     def __init__(
@@ -294,54 +269,72 @@ class OpenCodeLLMClient:
         sleep: Callable[[float], None] = time.sleep,
         repo_root: Path | None = None,
     ):
-        self.model = model or None
+        self.model = None
+        if model:
+            provider, _, selection = model.partition("/")
+            model_id, variant_separator, variant = selection.partition("#")
+            if not provider or not model_id or (variant_separator and not variant):
+                raise ValueError("OpenCode model must use provider/model[#variant]")
+            self.model = {"providerID": provider, "id": model_id}
+            if variant:
+                self.model["variant"] = variant
         self.timeout = timeout
         self._rng = rng or random.Random()
         self._sleep = sleep
-        self.repo_root = repo_root or Path(__file__).resolve().parent.parent
+        self.repo_root = repo_root or REPO_ROOT
 
     def complete(self, prompt: str, *, response_format: str = "json") -> str:
-        cmd = ["opencode", "run", "--pure", "--format", "json"]
-        if self.model:
-            cmd += ["-m", self.model]
-        cmd.append(prompt)
-
         last_exc: Exception | None = None
         for attempt in range(RETRY_MAX_ATTEMPTS):
             try:
-                return self._run_once(cmd)
-            except (subprocess.TimeoutExpired, OpenCodeRunError) as e:
+                return self._run_once(prompt)
+            except OpenCodeRunError as e:
                 last_exc = e
                 if attempt < RETRY_MAX_ATTEMPTS - 1:
                     delay = self._full_jitter(RETRY_BASE_DELAYS_S[attempt])
                     log.warning(
-                        "opencode run failed (%s), retry %d/%d in %.2fs",
+                        "OpenCode generation failed (%s), retry %d/%d in %.2fs",
                         e, attempt + 1, RETRY_MAX_ATTEMPTS, delay,
                     )
                     self._sleep(delay)
         raise RuntimeError(
-            f"opencode run failed after retries: {last_exc}"
+            f"OpenCode generation failed after retries: {last_exc}"
         ) from last_exc
 
-    def _run_once(self, cmd: list[str]) -> str:
-        """Run `opencode run` once; return the assistant's text output.
-
-        Raises OpenCodeRunError on nonzero exit, timeout, missing assistant
-        output, or output that is not parseable as JSON after repair.
-        """
+    def _api(self, method: str, path: str, *args: str) -> dict:
         try:
             proc = subprocess.run(
-                cmd, capture_output=True, text=True,
+                ["opencode", "api", method, path, *args], capture_output=True, text=True,
                 timeout=self.timeout, cwd=str(self.repo_root),
             )
         except subprocess.TimeoutExpired as e:
-            raise OpenCodeRunError(f"timeout after {self.timeout}s") from e
+            raise OpenCodeRunError(f"{method} {path} timed out after {self.timeout}s") from e
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout or "").strip()[:300]
             raise OpenCodeRunError(f"exit {proc.returncode}: {detail}")
-        text = _assistant_text_from_events(proc.stdout)
-        if not text:
-            raise OpenCodeRunError("no assistant text in output")
+        try:
+            result = json.loads(proc.stdout)
+        except json.JSONDecodeError as e:
+            raise OpenCodeRunError(f"invalid API response for {method} {path}: {e}") from e
+        data = result.get("data") if isinstance(result, dict) else None
+        if not isinstance(data, dict):
+            raise OpenCodeRunError(f"missing data in OpenCode response for {method} {path}")
+        return data
+
+    def _run_once(self, prompt: str) -> str:
+        model = self.model
+        if model is None:
+            location = urlencode({"location[directory]": str(self.repo_root.resolve())})
+            default = self._api("get", f"/api/model/default?{location}")
+            model = {key: default.get(key) for key in ("providerID", "id")}
+            if not all(isinstance(value, str) and value for value in model.values()):
+                raise OpenCodeRunError("no default OpenCode model for this project")
+
+        payload = json.dumps({"model": model, "prompt": prompt}, ensure_ascii=False)
+        result = self._api("post", "/api/experimental/generate/text", "--data", payload)
+        text = result.get("text")
+        if not isinstance(text, str) or not text.strip():
+            raise OpenCodeRunError("no assistant text in OpenCode response")
         # Retry-parse gate: only parseable JSON reaches the extraction pipeline.
         try:
             json.loads(repair_json(text))
@@ -727,10 +720,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--project-aliases", type=Path, default=None,
                         help="Path to project aliases JSON (default: <memory>/project-aliases.json)")
     parser.add_argument("--model", default=os.environ.get("LLM_MODEL"),
-                        help="opencode model override, passed as `-m provider/model` "
-                             "(default: opencode's configured model)")
+                        help="OpenCode V2 model override: provider/model[#variant] "
+                             "(default: the project's configured model)")
     parser.add_argument("--timeout", type=int, default=180,
-                        help="Timeout for the opencode run in seconds")
+                         help="Timeout per OpenCode API request in seconds")
     default_lock_timeout = int(os.environ.get("DIGEST_LOCK_TIMEOUT", "600"))
     parser.add_argument("--lock-timeout", type=int,
                         default=default_lock_timeout,
@@ -752,7 +745,6 @@ def main(argv: list[str] | None = None) -> int:
     if args.memory_path is not None:
         memory_path = args.memory_path.resolve()
     else:
-        from memory_server.cli import get_memory_path
         memory_path = get_memory_path().resolve()
     if not memory_path.is_dir():
         log.error("memory path is not a directory: %s", memory_path)
@@ -775,8 +767,10 @@ def main(argv: list[str] | None = None) -> int:
     project_aliases_path = args.project_aliases or (memory_path / "project-aliases.json")
     project_aliases = load_project_aliases(project_aliases_path)
 
-    # LLM backend: delegated to the opencode CLI (no credentials/models here).
-    llm = OpenCodeLLMClient(model=args.model, timeout=args.timeout)
+    try:
+        llm = OpenCodeLLMClient(model=args.model, timeout=args.timeout)
+    except ValueError as e:
+        parser.error(str(e))
 
     # Serialize digest runs: at most one LLM call chain per memory store.
     lock_handle = acquire_digest_lock(

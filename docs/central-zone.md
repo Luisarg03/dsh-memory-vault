@@ -26,21 +26,21 @@ de ahí).
 | Cliente | Config | Spawn |
 |---|---|---|
 | DSH profile `web` | bundle default: vault `~/.memories`, server `$DSH_HOME/memory-vault-server` (override con `DSH_MEMORY_PATH` / `DSH_MEMORY_SERVER_DIR`, o `~/.dsh/profiles/web/cordis.patch.yml`) | `uv run --directory dsh-memory-vault/memory-vault-server python server.py` |
-| opencode | `opencode plugin -g @luisarg/memory-opencode` (adaptador que registra `mcp.memory-server` + skills) | mismo comando, `MEMORY_PATH` default `~/.memories` |
+| OpenCode V2 | `opencode plugin add @luisarg/memory-opencode` (adaptador que registra `memory-server` + skills) | mismo comando, `MEMORY_PATH` default `~/.memories` |
 | PI | `pi install npm:@luisarg/memory-pi` (adaptador: extension registra `memory-server` + skills) | mismo comando, `MEMORY_PATH` default `~/.memories` |
 
 Los adaptadores leen el spec canónico `memory-vault-server/mcp-servers.json` (una entrada plana
 `memory-server`, viaja bundlado como `<pkg>/server/mcp-servers.json`) y lo traducen al dialecto de
-cada cliente. Un `memory-server` declarado a mano por el usuario siempre gana (en opencode no se
+cada cliente. Un `memory-server` declarado a mano por el usuario siempre gana (en OpenCode no se
 pisa; en PI el homónimo de `mcp.json` tiene prioridad sobre la extensión).
 
 > El default del bundle es `~/.memories` (no `$DSH_HOME/memory-vault`, que era la
 > regresión de 0.1.5): un perfil sin patch ya escribe en la zona central. Un patch
 > vacío (`[]`) no pinea nada, así que el default es lo que manda.
 
-> Pitfall (config manual): opencode usa la key **`environment`**, no `env` — `env` se ignora
-> silenciosamente y el server cae al vault default (escribe fuera de la zona). El adaptador
-> `@luisarg/memory-opencode` escribe la key correcta.
+> En OpenCode V2, la entrada manual va en **`mcp.servers.memory-server`**. Usá
+> **`environment`** para `MEMORY_PATH` y `codemode: false` para que las skills
+> puedan invocar las herramientas `memory-server_*` directamente.
 
 Rutas absolutas en la config manual: si el repo del server se mueve, actualizarla. Los
 adaptadores npm no dependen de rutas de máquina (el server va dentro del paquete).
@@ -92,7 +92,7 @@ mapa.
   detenidos, revisar la restauración antes de apuntar los clientes a esa copia. Un
   reset de Git no restaura SQLite ni los perfiles.
 - DSH: revivir patch anterior (`~/.dsh/profiles/web/cordis.patch.yml`).
-- opencode: revivir `mcp.memory-server` anterior en `opencode.json`.
+- OpenCode V2: restaurar `mcp.servers.memory-server` en `opencode.json(c)`.
 
 ## Tercer cliente
 

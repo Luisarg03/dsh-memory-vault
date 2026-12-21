@@ -278,7 +278,7 @@ describe('published entry points', () => {
     'packages/memory-mcp': ['Config', 'apply', 'name'],
     'packages/memory-auto': ['Config', 'apply', 'inject', 'name'],
     'packages/memory-pi': ['default'],
-    'packages/memory-opencode': ['MemoryOpenCode'],
+    'packages/memory-opencode': ['default'],
   }
 
   it('built output is importable and exports the plugin surface', async () => {
