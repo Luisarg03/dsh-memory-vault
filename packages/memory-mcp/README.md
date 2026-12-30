@@ -27,7 +27,7 @@ commands — nothing has to be copied into a skill directory:
 | Command | Source | What it does |
 |---|---|---|
 | `/brain` | `skills/brain/SKILL.md` | Reads the vault: topic search, recall by project, the profile, full exports — including the tool traps (`entry_type=profile` in `search_memory` always returns 0; `tags` are OR-matched; searches cap at 50) |
-| `/checkpoint` | `skills/checkpoint/SKILL.md` | Captures the session as `decision`/`fact`/`learning`/`convention` entries, then commits the vault |
+| `/checkpoint` | `skills/checkpoint/SKILL.md` | Captures the session as `decision`/`fact`/`learning`/`convention` entries; Git commit only on explicit request |
 
 They register at DSH's **bundled** rank (600), the weakest in the local discovery table, so a
 skill of the same name in a user or project root still wins. Each `SKILL.md` is the single source

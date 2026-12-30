@@ -82,7 +82,7 @@ def main() -> int:
 
         # Exact basename and timestamp are proof for the legacy association.
         n_ins, n_upd, errors = rebuild.rebuild(vault)
-        assert (n_ins, n_upd, errors) == (0, 2, []), (n_ins, n_upd, errors)
+        assert (n_ins, n_upd, errors) == (0, 3, []), (n_ins, n_upd, errors)
         assert s.search_entries(query="keystone")[0]["id"] == note["id"]
         assert not s.search_entries(query='"before legacy"')
         assert store.entry_file_relpath(s.db, note["id"]) == relpath
@@ -91,7 +91,7 @@ def main() -> int:
         )] == preserve
         before = snapshot(s.db)
         edited = file.read_bytes()
-        assert rebuild.rebuild(vault) == (0, 2, []) and snapshot(s.db) == before
+        assert rebuild.rebuild(vault) == (0, 3, []) and snapshot(s.db) == before
         assert file.read_bytes() == edited
 
         # A move between project scopes must not insert a second identity.
@@ -112,7 +112,7 @@ def main() -> int:
         # A rename with unchanged body is safe if the previous file is absent.
         renamed = file.with_name("renamed.md")
         file.rename(renamed)
-        assert rebuild.rebuild(vault) == (0, 2, [])
+        assert rebuild.rebuild(vault) == (0, 3, [])
         assert store.entry_file_relpath(s.db, note["id"]).endswith("/renamed.md")
         renamed.unlink()
         assert any(note["id"] in e for e in rebuild.rebuild(vault)[2]), "orphan not diagnosed"

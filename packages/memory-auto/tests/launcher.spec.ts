@@ -155,6 +155,7 @@ const argv = process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(join(root, 'uv-events.log'))}, JSON.stringify(argv) + '\\n');
 if (argv[0] === 'sync') process.exit(${uv.sync ?? 0});
 if (argv[0] === 'run') {
+  fs.writeFileSync(${JSON.stringify(join(root, 'workspace-env.json'))}, JSON.stringify({ workspace: process.env.MEMORY_WORKSPACE, cwd: process.cwd() }));
   const code = ${uv.run ?? 0};
   if (code !== 0) {
     ${uv.runOutput ? "process.stdout.write('partial-json-rpc\\n');" : ''}
@@ -207,9 +208,9 @@ exec ${JSON.stringify(SYSTEM_PYTHON)} "$@"
 }
 
 /** Minimal PATH containing only the Node directory plus safe system tools. */
-function spawnLauncher(env: { root: string; dir: string; bin: string }, extraEnv: Record<string, string> = {}) {
+function spawnLauncher(env: { root: string; dir: string; bin: string }, extraEnv: Record<string, string> = {}, cwd = env.dir) {
   return spawn(NODE, [join(env.dir, 'launcher.mjs')], {
-    cwd: env.dir,
+    cwd,
     env: { ...process.env, PATH: `${env.bin}:${process.env.PATH ?? ''}`, ...extraEnv },
     stdio: ['pipe', 'pipe', 'pipe'],
   })
@@ -245,6 +246,29 @@ async function collect(
 }
 
 describe.skipIf(!POSIX || !REAL_PYTHON)('vault server launcher — isolated fake integration', () => {
+  it('pins the caller workspace before running the server in its own directory', async () => {
+    const env = makeEnv({ uv: { sync: 0 } })
+    const workspace = join(env.root, 'project')
+    mkdirSync(workspace)
+    const result = await collect(spawnLauncher(env, {
+      MEMORY_VAULTS_CONFIG: join(env.root, 'vaults.json'), MEMORY_WORKSPACE: '',
+    }, workspace))
+    expect(result.code).toBe(0)
+    expect(JSON.parse(readFileSync(join(env.root, 'workspace-env.json'), 'utf8'))).toEqual({
+      workspace, cwd: env.dir,
+    })
+  })
+
+  it('keeps an explicitly pinned workspace unchanged', async () => {
+    const env = makeEnv({ uv: { sync: 0 } })
+    const workspace = join(env.root, 'explicit-project')
+    const result = await collect(spawnLauncher(env, {
+      MEMORY_VAULTS_CONFIG: join(env.root, 'vaults.json'), MEMORY_WORKSPACE: workspace,
+    }))
+    expect(result.code).toBe(0)
+    expect(JSON.parse(readFileSync(join(env.root, 'workspace-env.json'), 'utf8')).workspace).toBe(workspace)
+  })
+
   it('starts under uv after sync succeeds and keeps diagnostics off stdout', async () => {
     const env = makeEnv({ uv: { sync: 0 } })
     const result = await collect(spawnLauncher(env))

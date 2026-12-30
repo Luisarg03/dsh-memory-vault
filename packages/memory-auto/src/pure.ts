@@ -390,6 +390,7 @@ export interface ValidEntry {
   tags: string[]
   confidence: number
   openspec_change_id: string | null
+  routing_conflict?: boolean
 }
 
 /** One `list_tags` catalog row (server is the canonical vocabulary). */
@@ -468,6 +469,7 @@ export function buildExtractionPrompt(
     'Rules:',
     ...ENTRY_SELECTION_RULES.map((r) => `- ${r}`),
     '',
+    'If an entry may belong to another independent privacy scope or its destination is uncertain, set routing_conflict: true. Do not guess another vault or silently discard the entry; capture will wait for user confirmation.',
     'Return only the JSON array. No prose, no markdown fences.',
   )
   return {
@@ -563,7 +565,11 @@ export function validateEntries(payload: unknown): ValidEntry[] {
   for (const item of payload) {
     if (typeof item !== 'object' || item === null) continue
     const raw = item as Record<string, unknown>
+    if (raw.routing_conflict !== undefined && typeof raw.routing_conflict !== 'boolean') throw new Error('routing_conflict must be boolean')
     const entryType = raw.entry_type
+    if ((raw.routing_conflict === true || typeof raw.vault_id === 'string') &&
+        (typeof entryType !== 'string' || !(EXTRACTABLE_TYPES as readonly string[]).includes(entryType) ||
+         typeof raw.content !== 'string' || !raw.content.trim())) throw new Error('Cannot discard an unresolved routing conflict')
     if (typeof entryType !== 'string' || !(EXTRACTABLE_TYPES as readonly string[]).includes(entryType)) continue
     const content = typeof raw.content === 'string' ? raw.content.trim() : ''
     if (!content) continue
@@ -581,6 +587,7 @@ export function validateEntries(payload: unknown): ValidEntry[] {
       tags,
       confidence,
       openspec_change_id: changeId,
+      ...(raw.routing_conflict === true || typeof raw.vault_id === 'string' ? { routing_conflict: true } : {}),
     })
   }
   return valid

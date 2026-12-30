@@ -1,11 +1,13 @@
 """Minimal operational utility: vault backup / restore / diagnose (stdlib only).
 
-Never touches the live vault except through explicit absolute paths, and
-never while writers may be running: backup/restore refuse without
-``--ack-writers-stopped`` (this tool cannot stop real writers itself).
+Never touches the live vault except through explicit absolute paths.
+Offline backup/restore require ``--ack-writers-stopped``. Online backup uses
+the vault writer lock and rejects database or file changes during the copy.
 
     uv run --directory memory-vault-server python vault_ops.py backup \
         --vault /abs/vault --dest /abs/external-dir --ack-writers-stopped
+    uv run --directory memory-vault-server python vault_ops.py backup \
+        --vault /abs/vault --dest /abs/external-dir --online
     uv run --directory memory-vault-server python vault_ops.py restore \
         --snapshot /abs/external-dir --vault /abs/empty-dir --ack-writers-stopped
     uv run --directory memory-vault-server python vault_ops.py diagnose \
@@ -110,9 +112,7 @@ def _row_counts(db_path: Path) -> dict:
         con.close()
 
 
-def _copy_tree(vault: Path, dest: Path) -> dict[str, str]:
-    """Copy the vault tree (hidden files included, live files excluded)."""
-    hashes: dict[str, str] = {}
+def _tree_files(vault: Path):
     for dirpath, dirnames, filenames in os.walk(vault):
         dirnames.sort()
         dirnames[:] = [d for d in dirnames if d != "__pycache__"]
@@ -123,10 +123,21 @@ def _copy_tree(vault: Path, dest: Path) -> dict[str, str]:
                 continue
             src = Path(dirpath) / name
             rel = src.relative_to(vault).as_posix()
-            target = dest / "tree" / rel
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src, target)
-            hashes[rel] = _sha256(target)
+            yield rel, src
+
+
+def _tree_hashes(vault: Path) -> dict[str, str]:
+    return {rel: _sha256(source) for rel, source in _tree_files(vault)}
+
+
+def _copy_tree(vault: Path, dest: Path) -> dict[str, str]:
+    """Copy the vault tree (hidden files included, live files excluded)."""
+    hashes: dict[str, str] = {}
+    for rel, source in _tree_files(vault):
+        target = dest / "tree" / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, target)
+        hashes[rel] = _sha256(target)
     return hashes
 
 
@@ -135,36 +146,59 @@ def cmd_backup(args) -> int:
     dest = Path(args.dest)
     if not dest.is_absolute():
         raise ValueError(f"--dest must be absolute, got {args.dest!r}")
-    if not args.ack_writers_stopped:
-        print("refusing: pass --ack-writers-stopped once all writers are down",
+    online = getattr(args, "online", False)
+    if online and args.ack_writers_stopped:
+        raise ValueError("choose --online or --ack-writers-stopped, not both")
+    if not args.ack_writers_stopped and not online:
+        print("refusing: pass --online, or --ack-writers-stopped once all writers are down",
               file=sys.stderr)
         return 2
+    dest = dest.resolve()
     if vault == dest or dest.is_relative_to(vault):
         raise ValueError("--dest must be external to the vault")
     db_path = vault / DB_FILENAME
     if not db_path.is_file():
         raise ValueError(f"no {DB_FILENAME} in vault {vault}")
 
-    dest.mkdir(parents=True, exist_ok=True)
+    if online:
+        from tags import fcntl, vault_write_lock
+
+        if fcntl is None:
+            raise ValueError("online backup requires interprocess file locking")
+        with vault_write_lock(vault):
+            return _backup_snapshot(vault, dest, online=True)
+    return _backup_snapshot(vault, dest, online=False)
+
+
+def _backup_snapshot(vault: Path, dest: Path, *, online: bool) -> int:
+    dest.mkdir(parents=True, exist_ok=True, mode=0o700)
     if any(dest.iterdir()):
         raise ValueError(f"--dest must be empty, {dest} is not")
 
-    # Snapshot the DB through the online-backup API from a read-only source.
-    src = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    src = sqlite3.connect((vault / DB_FILENAME).as_uri() + "?mode=ro", uri=True)
     snap_db = dest / DB_FILENAME
     try:
+        source_version = src.execute("PRAGMA data_version").fetchone()[0]
+        source_hashes = _tree_hashes(vault) if online else None
         dst = sqlite3.connect(str(snap_db))
         try:
             src.backup(dst)
         finally:
             dst.close()
+        file_hashes = _copy_tree(vault, dest)
+        live_counts = _row_counts(vault / DB_FILENAME)
+        if online:
+            final_hashes = _tree_hashes(vault)
+            final_version = src.execute("PRAGMA data_version").fetchone()[0]
+            if source_version != final_version or source_hashes != file_hashes or file_hashes != final_hashes:
+                raise ValueError("vault changed during online backup; snapshot is incomplete and must not be used")
     finally:
         src.close()
-    integrity = sqlite3.connect(str(snap_db)).execute(
-        "PRAGMA integrity_check").fetchall()
-
-    file_hashes = _copy_tree(vault, dest)
-    live_counts = _row_counts(db_path)
+    verification = sqlite3.connect(str(snap_db))
+    try:
+        integrity = verification.execute("PRAGMA integrity_check").fetchall()
+    finally:
+        verification.close()
 
     # Self-verify: temp-restore the snapshot DB, compare row counts.
     with tempfile.TemporaryDirectory() as tmp:
@@ -181,6 +215,7 @@ def cmd_backup(args) -> int:
         "snapshot_rows": snap_counts,
         "snapshot_rows_match": match,
         "files": file_hashes,
+        "backup_mode": "online_locked" if online else "writers_stopped",
     }
     (dest / MANIFEST_FILENAME).write_text(
         json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
@@ -191,6 +226,7 @@ def cmd_backup(args) -> int:
         "snapshot_rows_match": match,
         "integrity_check": manifest["integrity_check"],
         "files": len(file_hashes),
+        "backup_mode": manifest["backup_mode"],
     }))
     if integrity != [("ok",)] or not match:
         print("backup verification FAILED", file=sys.stderr)
@@ -293,7 +329,7 @@ def cmd_diagnose(args) -> int:
         for md in sorted(projects_dir.rglob("*.md")):
             if md.name == "index.md":
                 continue
-            parsed = store._parse_okf_file(md)
+            parsed = s._parse_okf_file(md)
             if parsed is None:
                 report["entries"].append(
                     {"file": md.relative_to(vault).as_posix(),
@@ -340,10 +376,28 @@ def main(argv=None) -> int:
                        required=True)
         p.add_argument("--dest" if name == "backup" else "--vault", required=True)
         p.add_argument("--ack-writers-stopped", action="store_true")
+        if name == "backup":
+            p.add_argument("--online", action="store_true",
+                           help="Keep clients connected; serialize cooperating writers and verify source stability")
     d = sub.add_parser("diagnose")
     d.add_argument("--vault", required=True)
+    inventory_parser = sub.add_parser("inventory")
+    inventory_parser.add_argument("--vault", required=True)
+    migration_parser = sub.add_parser("migrate")
+    migration_parser.add_argument("--manifest", required=True)
+    migration_parser.add_argument("--apply", action="store_true")
+    migration_parser.add_argument("--ack-writers-stopped", action="store_true")
+    migration_parser.add_argument("--backup-root")
     args = parser.parse_args(argv)
     try:
+        if args.cmd in ("inventory", "migrate"):
+            from migration import inventory, migrate
+
+            result = inventory(args.vault) if args.cmd == "inventory" else migrate(
+                json.loads(Path(args.manifest).read_text(encoding="utf-8")), apply=args.apply,
+                ack_writers_stopped=args.ack_writers_stopped, backup_root=args.backup_root)
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0
         if args.cmd == "backup":
             return cmd_backup(args)
         if args.cmd == "restore":

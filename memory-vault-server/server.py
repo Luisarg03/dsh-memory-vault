@@ -1,9 +1,9 @@
 """MCP server exposing memory store tools via the Model Context Protocol.
 
-Ten tools (per openspec/specs/memory-mcp-server/spec.md):
+Legacy storage tools (per openspec/specs/memory-mcp-server/spec.md):
     search_memory, store_decision, store_fact, store_learning,
     store_convention, store_profile, store_source, export_memories,
-    get_profile, ping.
+    get_profile, ping. Also exposes list_tags, update_memory_tags and get_context.
 
 Note: `type-registry.yaml` also declares `context` and `idea`. They are valid
 `entries.entry_type` values and legal filters here, but no `store_*` tool
@@ -16,6 +16,7 @@ accessibility at startup.
 from __future__ import annotations
 
 import json
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -30,15 +31,16 @@ from mcp.types import (
     PaginatedRequestParams,
     TextContent,
     Tool,
+    ToolAnnotations,
 )
 
 from store import (
-    VALID_TYPES,
     MemoryStore,
     _first_non_heading_line,
     _tags_list,
     validate_project_key,
 )
+from routing import MemoryRouter, RoutingError, context_packet, router_from_env
 
 # Observability log: append-only JSONL. Path is derived from MEMORY_PATH so the
 # log lives next to the bundle, never blocking tool behavior.
@@ -56,7 +58,7 @@ def _log_path() -> Path:
     return _LOG_PATH
 
 
-def _log_tool_call(tool_name: str, params: dict) -> None:
+def _log_tool_call(tool_name: str, params: dict, *, path=None, elapsed_ms=None, response_chars=None) -> None:
     """Append a JSONL entry for each tool call. Silently ignore write errors."""
     try:
         entry = {
@@ -64,8 +66,11 @@ def _log_tool_call(tool_name: str, params: dict) -> None:
             "tool": tool_name,
             "project": params.get("project"),
             "entry_type": params.get("entry_type"),
+            "vault_id": params.get("vault_id"),
+            "elapsed_ms": elapsed_ms,
+            "response_chars": response_chars,
         }
-        path = _log_path()
+        path = path or _log_path()
         path.parent.mkdir(parents=True, exist_ok=True)
         with open(path, "a") as f:
             f.write(json.dumps(entry, default=str) + "\n")
@@ -90,6 +95,13 @@ def _string_list_arg(params: dict, name: str) -> list[str] | None:
     return values
 
 
+def _string_arg(params: dict, name: str) -> str | None:
+    value = params.get(name)
+    if value is not None and not isinstance(value, str):
+        raise ValueError(f"{name!r} must be a string")
+    return value
+
+
 def _derive_description(content: str) -> str:
     """Derive a one-sentence description from the first non-heading line."""
     return _first_non_heading_line(content) or content[:120]
@@ -102,11 +114,13 @@ def handle_search_memory(store: MemoryStore, params: dict) -> str:
     # Read scoping is fail-closed: only an omitted key means "all projects".
     # Explicit '', False, 0, [] or whitespace must not widen a scoped query.
     project = params.get("project")
-    entry_type = params.get("entry_type") or None
+    entry_type = _string_arg(params, "entry_type") or None
     tags = _string_list_arg(params, "tags")
-    query = params.get("query") or None
-    match = params.get("match") or "any"
+    query = _string_arg(params, "query") or None
+    match = _string_arg(params, "match") or "any"
     max_results = params.get("max_results", 50)
+    if not isinstance(max_results, int) or isinstance(max_results, bool) or not 1 <= max_results <= 200:
+        raise ValueError("max_results must be an integer between 1 and 200")
     exclude_projects = _string_list_arg(params, "exclude_projects")
     results = store.search_entries(
         project=project,
@@ -128,7 +142,7 @@ def handle_search_memory(store: MemoryStore, params: dict) -> str:
 
 
 def handle_list_tags(store: MemoryStore, params: dict) -> str:
-    query = params.get("query") or None
+    query = _string_arg(params, "query") or None
     project = params.get("project")
     exclude_projects = _string_list_arg(params, "exclude_projects")
     limit = params.get("limit", 20)
@@ -270,9 +284,9 @@ def handle_store_source(store: MemoryStore, params: dict) -> str:
 # ── Tool definitions (shared between list_tools and the wire-up) ──────────
 
 
-def _tool_definitions() -> list[Tool]:
+def _tool_definitions(valid_types=None) -> list[Tool]:
     """Static tool definitions for the memory-server MCP surface."""
-    valid_types = sorted(VALID_TYPES)
+    valid_types = sorted(valid_types or {"decision", "fact", "learning", "convention", "profile", "source", "idea", "context"})
     return [
         Tool(
             name="search_memory",
@@ -579,13 +593,31 @@ def _tool_definitions() -> list[Tool]:
 # ── MCP server factory (mcp 1.26.0 keyword-arg API) ───────────────────────
 
 
-def create_app(store: MemoryStore) -> Server:
+def create_app(store: MemoryStore | MemoryRouter) -> Server:
     """Create and return a configured MCP server instance.
 
     Uses the keyword-argument API of `mcp.server.Server` (>= 1.0). The handlers
     run synchronously (the underlying MCP layer awaits them in an executor).
     """
-    tool_defs = _tool_definitions()
+    tool_defs = _tool_definitions(store.valid_types if isinstance(store, MemoryStore) else None)
+    for tool in tool_defs:
+        if tool.name != "ping":
+            tool.input_schema["properties"]["vault_id"] = {"type": "string", "description": "Explicit authorized vault; omitted selects the default. Never grants access."}
+        if tool.name.startswith("store_") or tool.name == "update_memory_tags":
+            tool.input_schema["properties"]["routing_conflict"] = {"type": "boolean", "description": "True blocks writing until the user confirms the destination."}
+        if isinstance(store, MemoryRouter) and "entry_type" in tool.input_schema["properties"]:
+            tool.input_schema["properties"]["entry_type"].pop("enum", None)
+    tool_defs.append(Tool(
+        name="get_context",
+        description="Recall compact project context in ONE call (max 12,000 characters). Omit query for workspace-only context. Supply query only when the user requests thematic or cross-project exploration; searches only authorized vaults. Does not verify Git/code freshness.",
+        inputSchema={"type": "object", "properties": {
+            "project": {"type": "string", "description": "Defaults to the bound workspace project; required in legacy mode."},
+            "query": {"type": "string"},
+        }},
+    ))
+    for tool in tool_defs:
+        if tool.name in ("get_context", "get_profile", "search_memory", "list_tags", "export_memories", "ping"):
+            tool.annotations = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
     handlers = {
         "search_memory": handle_search_memory,
         "list_tags": handle_list_tags,
@@ -611,10 +643,36 @@ def create_app(store: MemoryStore) -> Server:
     ) -> CallToolResult:
         name = params.name
         arguments: dict[str, Any] = dict(params.arguments or {})
-        if name not in handlers:
+        if name not in handlers and name != "get_context":
             raise ValueError(f"Unknown tool: {name}")
-        text = handlers[name](store, arguments)
-        _log_tool_call(name, arguments)
+        started = time.perf_counter()
+        target = store if isinstance(store, MemoryStore) else None
+        try:
+            write = name.startswith("store_") or name == "update_memory_tags"
+            if write and arguments.get("routing_conflict"):
+                raise RoutingError("routing_conflict", "Ask the user to confirm the destination before writing.")
+            if isinstance(store, MemoryRouter) and any(key in arguments for key in ("workspace", "memory_path", "config_path")):
+                raise RoutingError("permission_denied", "Connection identity cannot be changed by tool arguments.")
+            if name == "get_context":
+                text = json.dumps(context_packet(store, arguments), ensure_ascii=False)
+                if isinstance(store, MemoryRouter):
+                    target = store.resolve()[1]
+            elif name == "ping":
+                text = handle_ping(target, arguments)
+            else:
+                if isinstance(store, MemoryRouter):
+                    vault_id, target = store.resolve(arguments.get("vault_id"), write=write)
+                    arguments["vault_id"] = vault_id
+                    if name.startswith("store_") and name != "store_source":
+                        arguments.setdefault("project", store.require_binding()["project"])
+                elif "vault_id" in arguments:
+                    raise RoutingError("vault_unavailable", "Vault selection requires router mode.")
+                text = handlers[name](target, arguments)
+        except RoutingError as error:
+            return CallToolResult(content=[TextContent(type="text", text=json.dumps({"code": error.code, "message": str(error)}))], isError=True)
+        if target is not None:
+            _log_tool_call(name, arguments, path=target.storage_path / "tool-calls.log",
+                           elapsed_ms=round((time.perf_counter() - started) * 1000, 3), response_chars=len(text))
         return CallToolResult(
             content=[TextContent(type="text", text=text)],
             isError=False,
@@ -634,13 +692,21 @@ async def run() -> None:
     """Validate storage, build store, start stdio MCP server."""
     from cli import get_memory_path, validate_storage_path
 
-    memory_path = get_memory_path()
-    validate_storage_path(str(memory_path))
-    store = MemoryStore(storage_path=memory_path)
-    store.initialize()
+    store = router_from_env()
+    if store is None:
+        memory_path = get_memory_path()
+        validate_storage_path(str(memory_path))
+        store = MemoryStore(storage_path=memory_path)
+        store.initialize()
     app = create_app(store)
-    async with stdio_server() as (r, w):
-        await app.run(r, w, app.create_initialization_options())
+    try:
+        async with stdio_server() as (r, w):
+            await app.run(r, w, app.create_initialization_options())
+    finally:
+        if isinstance(store, MemoryRouter):
+            store.close()
+        else:
+            store.db.close()
 
 
 def main() -> None:

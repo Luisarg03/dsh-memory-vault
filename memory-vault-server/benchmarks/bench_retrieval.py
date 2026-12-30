@@ -36,7 +36,7 @@ ISOLATED_IMPORT = "import sys; sys.path.insert(0, sys.argv.pop(1)); "
 
 def snapshot(path: Path, ref: str | None) -> None:
     path.mkdir()
-    for name in SOURCES:
+    for name in ((*SOURCES, "routing.py") if ref is None else SOURCES):
         if ref is None:
             source = SERVER / name
             if source.is_symlink() or not source.is_file():
@@ -181,6 +181,7 @@ def measure(vault: str, warm: str, cold: str) -> None:
     if db.db.execute("PRAGMA query_only").fetchone()[0] != 1:
         raise RuntimeError("timed probe requires a read-only SQLite connection")
     responses, result = {}, {}
+    context_stats = None
     try:
         for name, call in operations(server, db).items():
             expected = call()
@@ -193,15 +194,37 @@ def measure(vault: str, warm: str, cold: str) -> None:
                     if phase == "cache_empty":
                         store._parse_okf_file_cached.cache_clear()
                         db._vocab_cache = None
+                        getattr(db, "_identity_cache", {}).clear()
                     started = time.perf_counter()
                     actual = call()
                     samples.append(elapsed(started))
                     if actual != expected:
                         raise RuntimeError(f"non-repeatable response: {name} ({phase})")
                 result[name][phase] = summary(samples)
+        if hasattr(server, "context_packet"):
+            def recall_context():
+                return json.dumps(server.context_packet(db, {"project": PROJECT}), ensure_ascii=False)
+
+            expected_context = recall_context()
+            if len(expected_context) > 12_000:
+                raise RuntimeError("context exceeds the public response budget")
+            context_stats = {"mcp_calls": 1, "response_characters": len(expected_context)}
+            for phase, samples_count in (("warm", int(warm)), ("cache_empty", int(cold))):
+                samples = []
+                for sample in range(samples_count):
+                    if phase == "cache_empty":
+                        store._parse_okf_file_cached.cache_clear()
+                        db._vocab_cache = None
+                        getattr(db, "_identity_cache", {}).clear()
+                    started = time.perf_counter()
+                    actual = recall_context()
+                    samples.append(elapsed(started))
+                    if actual != expected_context:
+                        raise RuntimeError("non-repeatable get_context response")
+                context_stats[phase] = summary(samples)
     finally:
         db.db.close()
-    print(json.dumps({"response": responses, "timings_ms": result, "initialize_ms": initialization}))
+    print(json.dumps({"response": responses, "timings_ms": result, "initialize_ms": initialization, "get_context": context_stats}))
 
 
 async def stdio(code: Path, vault: Path, samples: int) -> dict:
@@ -234,6 +257,7 @@ def compare(expected: dict, actual: dict) -> None:
 
 
 def run(args):
+    baseline_ref = getattr(args, "baseline_ref", BASELINE)
     size = "mini" if args.self_test else args.fixture
     warm, cold, launches = (1, 1, 1) if args.self_test else (args.iterations, args.cold_iterations, 3)
     with tempfile.TemporaryDirectory(prefix="memory-retrieval-") as tmp:
@@ -247,7 +271,7 @@ def run(args):
         base, candidate = root / "baseline", root / "candidate"
         snapshot(candidate, None)
         if not args.self_test:
-            snapshot(base, BASELINE)
+            snapshot(base, baseline_ref)
         worker("seed", candidate if args.self_test else base, fixture, size, args.dense_tags)
         frozen = {path: tree_hash(path) for path in ([fixture, candidate] if args.self_test else [fixture, base, candidate])}
         runs, expected = [], None
@@ -268,7 +292,7 @@ def run(args):
         if any(tree_hash(path) != original for path, original in frozen.items()):
             raise RuntimeError("benchmark modified a frozen input")
         print(json.dumps({
-            "baseline": BASELINE if not args.self_test else None,
+            "baseline": baseline_ref if not args.self_test else None,
             "fixture": {"files": SIZES[size][0], "projects": SIZES[size][1],
                         "scoped_files": SIZES[size][2], "dense_tags": args.dense_tags},
             "runtime": {"python": sys.version.split()[0], "sqlite": sqlite3.sqlite_version},
@@ -288,7 +312,10 @@ def main():
     parser.add_argument("--iterations", type=int, default=30)
     parser.add_argument("--cold-iterations", type=int, default=7)
     parser.add_argument("--self-test", action="store_true", help="mini synthetic fixture for CI")
+    parser.add_argument("--baseline-ref", default=BASELINE, help="Git revision to compare (default: v0.3.2)")
     args = parser.parse_args()
+    if not args.baseline_ref or args.baseline_ref.startswith("-"):
+        parser.error("baseline-ref must be a Git revision, not an option")
     if not 1 <= args.iterations <= 200 or not 1 <= args.cold_iterations <= 30:
         parser.error("sample counts must be 1–200 warm and 1–30 cache-empty")
     run(args)

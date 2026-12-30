@@ -248,6 +248,60 @@ describe('plugin project guard (real handlers + real digest, stub MCP server)', 
   const enter = async (): Promise<PreStepDecision> => ({ kind: 'enter', messages: [user('existing context')] })
   const LONG_TEXT = 'working on the deploy pipeline retry logic today, uploads fail on flaky networks and need backoff'
 
+  it('captures only the pinned router binding, without project-folder inference', async () => {
+    const configPath = join(tmp('guard-routing-'), 'vaults.json')
+    writeFileSync(configPath, JSON.stringify({ version: 1,
+      vaults: { personal: { path: vault, description: 'Personal development' } },
+      workspaces: { [knownWork]: { project: 'routed/project', default_vault: 'personal',
+        read_vaults: ['personal'], write_vaults: ['personal'] } } }))
+    vi.stubEnv('MEMORY_VAULTS_CONFIG', configPath)
+    vi.stubEnv('MEMORY_WORKSPACE', knownWork)
+    try {
+      const memlog = join(tmp('guard-log-'), 'mem.log')
+      const harness = boot(memlog)
+      const routed = session('sess-routed', knownWork)
+      await harness.emit('session/created', routed)
+      await commitEvent(harness, routed, activity(LONG_TEXT))
+      await harness.emit('session/disposed', routed)
+      expect(memlogLines(memlog).filter((line) => line.tool === 'store_fact')).toEqual([
+        expect.objectContaining({ project: 'routed/project' }),
+      ])
+      expect(harness.prompts.join('\n')).toContain('storage_scope: Personal development')
+      const rejected = session('sess-wrong-router-workspace', unknownWork)
+      await harness.emit('session/created', rejected)
+      await commitEvent(harness, rejected, activity(LONG_TEXT))
+      await harness.emit('session/disposed', rejected)
+      expect(memlogLines(memlog)).toHaveLength(1)
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
+
+  it('pauses capture after router changes without consuming session history', async () => {
+    const configPath = join(tmp('guard-routing-'), 'vaults.json')
+    const config = { version: 1, vaults: { personal: { path: vault, description: 'Personal development' } },
+      workspaces: { [knownWork]: { project: 'routed/project', default_vault: 'personal',
+        read_vaults: ['personal'], write_vaults: ['personal'] } } }
+    writeFileSync(configPath, JSON.stringify(config))
+    vi.stubEnv('MEMORY_VAULTS_CONFIG', configPath)
+    vi.stubEnv('MEMORY_WORKSPACE', knownWork)
+    try {
+      const memlog = join(tmp('guard-log-'), 'mem.log')
+      const harness = boot(memlog)
+      const routed = session('sess-router-changed', knownWork)
+      await harness.emit('session/created', routed)
+      await commitEvent(harness, routed, activity(LONG_TEXT))
+      writeFileSync(configPath, JSON.stringify(config) + '\n')
+      await harness.emit('agent/status', { agent: { session: routed }, status: 'idle' })
+      await harness.emit('session/disposed', routed)
+      expect(memlogLines(memlog)).toEqual([])
+      expect(harness.prompts).toEqual([])
+      expect(await routed.readEvents()).toHaveLength(1)
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
+
   it('stores nothing and queues no checkpoint for an unverified project', async () => {
     const memlog = join(tmp('guard-log-'), 'mem.log')
     const h = boot(memlog)

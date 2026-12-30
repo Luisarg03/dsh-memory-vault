@@ -8,6 +8,7 @@ import { extractTextContent } from '@deepseek-ai/dsh-llm/message'
 import type { FinishReason, GenerateOptions, Message } from '@deepseek-ai/dsh-llm'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import type { Context } from '@deepseek-ai/cordis'
+import { workspaceBinding } from './workspace.js'
 
 // dsh-llm 0.2 removed the catch-all 'plugin' message source kind: producers
 // declare their own kind by augmenting MessageSourceMap (consumers fall
@@ -330,6 +331,10 @@ export async function writeEntries(
   let upserted = 0
   let failed = 0
   const newTags: string[] = []
+  if (entries.some((entry) => entry.routing_conflict)) {
+    console.warn('[memory-auto] destination requires user confirmation; capture remains pending')
+    return { upserted: 0, failed: entries.length, newTags }
+  }
   for (const [index, e] of entries.entries()) {
     if (signal?.aborted || !(await stillValid()) || signal?.aborted) {
       failed += entries.length - index
@@ -380,7 +385,18 @@ export async function digestSessionDSM(
   if (!project.trim() || signal?.aborted) return false
   text = text.trim()
   if (!text || text.length < (config.minTranscriptChars ?? MIN_DIGEST_TRANSCRIPT_CHARS)) return true
-  const transcript = `## context\nproject: ${project}\ndirectory: ${directory}\n\n${text}`
+  let scope = ''
+  if (process.env.MEMORY_VAULTS_CONFIG) {
+    try {
+      const binding = workspaceBinding(process.env.MEMORY_VAULTS_CONFIG, process.env.MEMORY_WORKSPACE ?? '')
+      if (binding.project !== project) return false
+      scope = `\nstorage_scope: ${binding.scope}`
+    } catch (error) {
+      console.warn('[memory-auto] routing unavailable:', error instanceof Error ? error.message : String(error))
+      return false
+    }
+  }
+  const transcript = `## context\nproject: ${project}\ndirectory: ${directory}${scope}\n\n${text}`
   const { chunks, omittedChars } = transcriptChunks(transcript)
   const omissionNote = omittedChars ? `omitted ${omittedChars} characters between the opening and latest content` : ''
   if (omissionNote) console.warn(`[memory-auto] digest ${sessionId}: ${omissionNote}`)

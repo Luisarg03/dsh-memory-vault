@@ -21,6 +21,7 @@
     "extension.js",
     "lib.js",
     "server/",
+    "vault/",
     "skills/"
   ],
   "pi": {

@@ -18,5 +18,7 @@
         args: [!!js "(process.env.DSH_MEMORY_SERVER_DIR ?? dshHomePath('memory-vault-server')) + '/launcher.mjs'"]
         env:
           MEMORY_PATH: !!js process.env.DSH_MEMORY_PATH ?? (process.env.HOME || process.env.USERPROFILE || '') + '/.memories'
+          MEMORY_VAULTS_CONFIG: !!js process.env.MEMORY_VAULTS_CONFIG ?? ''
+          MEMORY_WORKSPACE: !!js process.env.MEMORY_WORKSPACE ?? ''
           UV_CACHE_DIR: /tmp/uv-cache
         cwd: !!js process.env.DSH_MEMORY_SERVER_DIR ?? dshHomePath('memory-vault-server')

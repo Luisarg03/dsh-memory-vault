@@ -14,6 +14,7 @@ memory-vault/
 ├── type-registry.yaml  # type registry (source of truth)
 ├── tag-vocabulary.json # tag normalization
 ├── projects/           # per-project entries (created on first use)
+│   └── <project>/profiles/profile.md  # portable profile, created via store_profile
 ├── raw/                # loose Source entries (created on first use)
 ├── logs/               # digest logs (created on first use)
 └── memory.db           # SQLite index (FTS5), rebuildable from markdown

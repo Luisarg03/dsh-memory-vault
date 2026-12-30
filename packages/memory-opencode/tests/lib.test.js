@@ -50,6 +50,13 @@ describe('buildMcpEntry', () => {
 })
 
 describe('loadSpec', () => {
+  it('forwards explicit router identity from the canonical spec', () => {
+    const env = { HOME: '/home/u', MEMORY_VAULTS_CONFIG: '/config/vaults.json', MEMORY_WORKSPACE: '/workspace/repo' }
+    const server = buildMcpEntry(loadSpec(PKG_DIR), { serverDir: SERVER_DIR, env })
+    expect(server.environment.MEMORY_VAULTS_CONFIG).toBe(env.MEMORY_VAULTS_CONFIG)
+    expect(server.environment.MEMORY_WORKSPACE).toBe(env.MEMORY_WORKSPACE)
+  })
+
   it('reads the bundled spec', () => {
     const spec = loadSpec(PKG_DIR)
     expect(spec.command).toBe('uv')

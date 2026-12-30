@@ -1,4 +1,4 @@
-import { cpSync, existsSync, mkdirSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -12,6 +12,7 @@ import Schema from '@deepseek-ai/schemastery'
 import { buildCommitCheckpointPrompt, buildCheckpointPrompt, defaultVaultPath, isGitCommit, resolveProjectKey } from './pure.js'
 import { digestSessionDSM, transcriptOfDSM } from './digest.js'
 import { skillsProvider } from './skills.js'
+import { workspaceBinding } from './workspace.js'
 
 export const name = 'memory-auto'
 
@@ -46,6 +47,7 @@ interface SessionEntry {
   prefix: SessionLogOffset
   history?: Promise<boolean>
   key?: string
+  bindingFingerprint?: string
   paused: boolean
   activity: string[]
   checkpoint?: 'commit' | 'compaction'
@@ -67,7 +69,7 @@ function copyBundle(memoryPath: string, serverDir: string): void {
     cpSync(bundledServer, serverDir, { recursive: true, force: true })
   }
   const starter = join(packageRoot, 'vault')
-  if (!existsSync(join(memoryPath, 'type-registry.yaml')) && existsSync(starter)) {
+  if (!process.env.MEMORY_VAULTS_CONFIG && !existsSync(join(memoryPath, 'type-registry.yaml')) && existsSync(starter)) {
     mkdirSync(memoryPath, { recursive: true })
     cpSync(starter, memoryPath, { recursive: true })
   }
@@ -107,8 +109,15 @@ export function apply(ctx: Context, config: Config) {
   const serverDir = resolveServerDir(config.serverDir)
   copyBundle(memoryPath, serverDir)
   if (!existsSync(join(serverDir, 'server.py'))) console.warn(`[memory-auto] vault server not found at ${serverDir}`)
-  if (!existsSync(join(memoryPath, 'type-registry.yaml'))) console.warn(`[memory-auto] vault starter not found at ${memoryPath}`)
+  if (!process.env.MEMORY_VAULTS_CONFIG && !existsSync(join(memoryPath, 'type-registry.yaml'))) console.warn(`[memory-auto] vault starter not found at ${memoryPath}`)
   const digestConfig = { ...config, memoryPath, serverDir }
+  const routerConfig = process.env.MEMORY_VAULTS_CONFIG
+  const pinnedWorkspace = process.env.MEMORY_WORKSPACE ?? ''
+  let initialRoutingFingerprint: string | undefined
+  if (routerConfig) {
+    try { initialRoutingFingerprint = workspaceBinding(routerConfig, pinnedWorkspace).fingerprint }
+    catch (error) { console.warn('[memory-auto] routing unavailable:', error instanceof Error ? error.message : String(error)) }
+  }
 
   const live = new Map<Session, SessionEntry>()
   const finishing = new Map<SessionEntry, Promise<void>>()
@@ -153,6 +162,19 @@ export function apply(ctx: Context, config: Config) {
     if (entry.paused || timedOut || !(await historySafe(entry))) return
     const cwd = entry.cwd
     if (entry.paused || timedOut || !cwd) return
+    if (routerConfig) {
+      try {
+        const binding = workspaceBinding(routerConfig, pinnedWorkspace)
+        if (!initialRoutingFingerprint || binding.fingerprint !== initialRoutingFingerprint) throw new Error('routing requires a fresh connection')
+        if (realpathSync(cwd) !== binding.workspace) throw new Error('session differs from the connection workspace')
+        if (entry.bindingFingerprint && entry.bindingFingerprint !== binding.fingerprint) throw new Error('routing configuration changed')
+        entry.bindingFingerprint = binding.fingerprint
+        return (entry.key = binding.project)
+      } catch (error) {
+        pause(entry, error instanceof Error ? error.message : String(error))
+        return
+      }
+    }
     const current = await resolveProjectKey(cwd, { vaultPath: memoryPath })
     if (entry.paused || timedOut || entry.cwd !== cwd) return
     if (!current.verified) {

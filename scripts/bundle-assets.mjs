@@ -147,7 +147,7 @@ try {
     for (const file of SERVER_FILES) copyFileSync(join(serverSource, file), join(serverTarget, file))
   }
 
-  for (const pkg of DSH_PACKAGES) {
+  for (const pkg of [...DSH_PACKAGES, ...ADAPTER_PACKAGES]) {
     const dir = join(ROOT, 'packages', pkg)
 
     // vault starter (no data dirs)

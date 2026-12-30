@@ -51,7 +51,7 @@ def _collect(store, mod) -> list[FileEntry]:
 
     def add(path: Path, project: str, kind: str) -> None:
         rel = mod.file_relpath_for(vault, path)
-        parsed = mod._parse_okf_file(path)
+        parsed = store._parse_okf_file(path)
         if parsed is None:
             raise ValueError(f"unparseable entry: {rel}")
         is_source = kind == "source"
@@ -60,17 +60,17 @@ def _collect(store, mod) -> list[FileEntry]:
             raise ValueError(f"invalid Source URL: {rel}")
         if is_source:
             dedup = f"source:url:{url}" if url else _path_id(rel)
+        elif kind == "profile":
+            dedup = f"profile:{project}"
         else:
             dedup = store._make_dedup_key(kind, project, parsed["content"])
         entries.append(FileEntry(path, rel, project, kind, parsed, dedup,
-                                 path.stem if is_source else _path_id(rel)))
+                                 parsed["id"] if kind == "profile" else path.stem if is_source else _path_id(rel)))
 
-    # Use the same exact project/tree semantics as retrieval (metadata cannot
-    # move an entry). Profiles exist only in the DB.
     for project, filename in store._iter_project_files(None, None, []):
         path = Path(filename)
         kind = mod._DIR_TO_SINGULAR[path.parent.name]
-        if path.parent.name in mod._type_order:
+        if path.parent.name in store.type_order:
             add(path, mod.validate_project_key(project), kind)
     if raw.is_dir():
         for path in sorted(raw.glob("*.md")):
@@ -116,13 +116,13 @@ def _plan(store, mod, files: list[FileEntry]):
     for entry_id, rel in mapped.items():
         parts = mod._validated_relpath_parts(rel)
         row = rows.get(entry_id)
-        if row is None or row["entry_type"] == "profile":
+        if row is None:
             raise ValueError(f"invalid mapping: {entry_id} -> {rel}")
         if row["entry_type"] == "source":
             prefix = ("raw",)
         else:
             project = mod.validate_project_key(row["project"])
-            prefix = ("projects", *project.split("/"), mod._TYPE_DIR_MAP[row["entry_type"]])
+            prefix = ("projects", *project.split("/"), store.type_dirs[row["entry_type"]])
         if parts[:-1] != prefix or not parts[-1].endswith(".md"):
             raise ValueError(f"mapping outside entry scope: {entry_id} -> {rel}")
         path = mod.contained_path(vault, *parts)
@@ -147,7 +147,7 @@ def _plan(store, mod, files: list[FileEntry]):
         if other is not None:
             raise ValueError(f"{f.rel} and {other} claim {entry_id}")
         if row is not None:
-            if (row["project"], row["entry_type"]) != f.scope:
+            if f.kind != "source" and (row["project"], row["entry_type"]) != f.scope:
                 raise ValueError(f"scope conflict: {f.rel} vs {entry_id}")
             old_rel = mapped.get(entry_id)
             if old_rel and old_rel != f.rel and (
@@ -181,7 +181,7 @@ def _plan(store, mod, files: list[FileEntry]):
     # Unmatched rows in the same scope may be older versions of a candidate.
     unmatched = defaultdict(list)
     for entry_id, row in rows.items():
-        if entry_id not in claimed and row["entry_type"] != "profile":
+        if entry_id not in claimed:
             unmatched[row["project"], row["entry_type"]].append(row)
     fresh = []
     for f in files:

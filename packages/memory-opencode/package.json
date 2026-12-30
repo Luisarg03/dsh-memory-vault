@@ -18,6 +18,7 @@
     "index.js",
     "lib.js",
     "server/",
+    "vault/",
     "skills/"
   ],
   "scripts": {

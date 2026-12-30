@@ -5,6 +5,8 @@ stack: persistent OKF memory for [DeepSeek Harness](https://deepseek-harness.git
 
 ## Architecture
 
+- [multi-vault.md](multi-vault.md) — authorized workspace routing, one-call context, onboarding and copy-only migration
+
 - [architecture.md](architecture.md) — component overview, the entry surface, and the pipelines
 - Diagrams (standalone HTML, open in any browser):
   - [memory-loop](diagrams/memory-loop.html) — one session per lap: recall, work, capture, commit
@@ -34,8 +36,9 @@ stack: persistent OKF memory for [DeepSeek Harness](https://deepseek-harness.git
   in [README.md](../README.md#configuration)).
 - Markdown files under `memory-vault/projects/` are the source of truth; SQLite is a derived,
   rebuildable search index (`memory-vault-server/rebuild_index.py` rebuilds it from Markdown).
-  Profile rows are the exception: they live only in SQLite and are restored by the vault's own
-  profile sync script, not by the rebuild.
+  Profiles also live in Markdown (`projects/<project>/profiles/profile.md`), with stable IDs
+  and dates. Export legacy SQLite-only profiles with `MemoryStore.materialize_profiles()`
+  on a verified copy before migration. A full rebuild can then recover them too.
 - The digest runs in-process through `ctx.llm` — no external CLI and no digest-script env var.
 - Skills ship inside the packages and register at DSH's **bundled** rank, so a user-level skill
   of the same name always wins. `checkpoint-perfil`, which maintains a personal profile layer,
