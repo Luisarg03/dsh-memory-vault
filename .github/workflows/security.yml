@@ -43,8 +43,8 @@ jobs:
       - name: Install
         run: pnpm install --frozen-lockfile
 
-      - name: Audit dependencies (high and above)
-        run: pnpm audit --audit-level=high
+      - name: Audit dependencies (moderate and above)
+        run: pnpm audit --audit-level=moderate
 
       # The lockfile is the supply-chain boundary: if it does not match the
       # manifests, `--frozen-lockfile` would already have failed above, but a

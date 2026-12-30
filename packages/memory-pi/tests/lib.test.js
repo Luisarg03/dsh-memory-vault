@@ -1,6 +1,8 @@
 // Adapter logic tests: the spec → PI transformation and the extension's
 // registration call. Run against the bundled server/ (`pnpm bundle` first);
 // CI builds before testing.
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
@@ -66,6 +68,23 @@ describe('loadSpec', () => {
 })
 
 describe('extension registration', () => {
+  it('loads and validates the package through the native PI host', async () => {
+    const { discoverAndLoadExtensions } = await import('@earendil-works/pi-coding-agent')
+    const isolatedDir = await mkdtemp(join(tmpdir(), 'memory-pi-host-'))
+    try {
+      const loaded = await discoverAndLoadExtensions([PKG_DIR], isolatedDir, isolatedDir)
+      expect(loaded.errors).toEqual([])
+      expect(loaded.extensions).toHaveLength(1)
+      const servers = loaded.runtime.mcpServers.list()
+      expect(servers).toHaveLength(1)
+      expect(servers[0].name).toBe(SERVER_NAME)
+      expect(servers[0].config.command).toBe(process.execPath)
+      expect(servers[0].config.args).toEqual([join(SERVER_DIR, 'runtime.mjs')])
+    } finally {
+      await rm(isolatedDir, { recursive: true, force: true })
+    }
+  }, 15000)
+
   it('registers memory-server exactly once, with a resolved config', () => {
     const calls = []
     memoryServerExtension({ registerMcpServer: (name, config) => calls.push([name, config]) })

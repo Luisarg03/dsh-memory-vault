@@ -3,6 +3,11 @@
 Public documentation for the [dsh-memory-vault](https://github.com/Luisarg03/dsh-memory-vault)
 stack: client-independent MCP memory, with optional DSH, PI and OpenCode integrations.
 
+## Start here
+
+- [packages.md](packages.md) — choose among the five npm packages, configure
+  server-only memory, understand DSH automatic capture and migrate existing connections safely
+
 ## Architecture
 
 - [multi-vault.md](multi-vault.md) — authorized workspace routing, one-call context, onboarding and copy-only migration
@@ -22,6 +27,8 @@ stack: client-independent MCP memory, with optional DSH, PI and OpenCode integra
 | `@luisarg/memory-server` | Standalone runtime and local administration; no host SDK dependency | [packages/memory-server/README.md](../packages/memory-server/README.md) |
 | `@luisarg/memory-mcp` | Cordis bundle: MCP stdio client that connects DSH to the vault server, plus the `brain` and `checkpoint` skills | [packages/memory-mcp/README.md](../packages/memory-mcp/README.md) |
 | `@luisarg/memory-auto` | Cordis bundle: auto-captures session memory at idle/commit/compaction/end checkpoints, plus the `checkpoint-auto` skill | [packages/memory-auto/README.md](../packages/memory-auto/README.md) |
+| `@luisarg/memory-pi` | Optional PI integration: server and skill registration | [Package guide](packages.md#memory-pi-optional-pi-registration) |
+| `@luisarg/memory-opencode` | Optional OpenCode V2 integration: server and skill registration | [Package guide](packages.md#memory-opencode-optional-opencode-v2-registration) |
 | `memory-vault-server/` | Python MCP server: SQLite FTS5 + Markdown OKF | [architecture.md](architecture.md#component-overview) |
 | `memory-vault/` | Starter vault: OKF templates + type registry + tag vocabulary | [memory-vault/README.md](../memory-vault/README.md) |
 | `scripts/digest_session.py` | Optional standalone digest CLI (not used by the plugins) | — |
