@@ -1,6 +1,6 @@
 {
   "name": "@luisarg/memory-server",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "type": "module",
   "description": "Client-independent MCP memory server: Markdown vaults, SQLite search and workspace routing",
   "license": "MIT",

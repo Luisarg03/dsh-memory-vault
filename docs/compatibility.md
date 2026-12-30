@@ -3,9 +3,9 @@
 This assessment covers the `0.6.0` packages. It distinguishes protocol interoperability
 from native plugin compatibility. Passing one does not establish the other.
 
-## Version 0.7.0: standalone runtime
+## Version 0.7.1: standalone runtime
 
-Version 0.7.0 includes `@luisarg/memory-server`, with no host SDK dependencies.
+Version 0.7.1 includes `@luisarg/memory-server`, with no host SDK dependencies.
 It provides the `memory-vault` CLI, safe first-vault setup, the shared uv/pip launcher,
 and local administration. PI/OpenCode adapters now use this same runtime entry point;
 OpenCode connections preserve cwd and disable pooling. Existing manual definitions
@@ -19,7 +19,7 @@ no copied authentication and no model calls. This validates Codex's native MCP
 transport/tool execution, not model behavior or installation of optional skills.
 
 The historical findings below apply to the 0.6.0 artifacts. In particular,
-the direct-uv and fresh-vault gaps are addressed in 0.7.0, while native DSH 0.4
+the direct-uv and fresh-vault gaps are addressed in 0.7.1, while native DSH 0.4
 plugin support remains unverified.
 No DSH compatibility guard has been removed.
 

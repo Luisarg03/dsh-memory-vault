@@ -1,10 +1,14 @@
 # Releasing & version tags
 
-## Release 0.7.0
+## Release 0.7.1
 
-Version 0.7.0 adds a fifth package, `@luisarg/memory-server`, to the
+Version 0.7.1 adds a fifth package, `@luisarg/memory-server`, to the
 lockstep version, tarball validation and publish loops. It has no host SDK
 dependency and ships `memory-vault` as a CLI rather than a plugin export.
+
+The `v0.7.0` tag is retained as an unpublished attempt: CI rejected a stale
+four-tarball count before publishing any stable npm version. Version 0.7.1
+derives that count from the release package list and includes a regression test.
 
 All five packages are versioned together. The modified integrations do not
 overwrite 0.6.0 artifacts. PI/OpenCode share the standalone startup, including

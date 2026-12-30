@@ -154,7 +154,8 @@ jobs:
           for dir in packages/memory-server packages/memory-mcp packages/memory-auto packages/memory-pi packages/memory-opencode; do
             (cd "$dir" && npm pack --ignore-scripts --pack-destination "$tarballs")
           done
-          test "$(ls "$tarballs"/*.tgz | wc -l)" -eq 4
+          expected="$(node --input-type=module -e 'import { PACKAGES } from "./scripts/release-lib.mjs"; console.log(PACKAGES.length)')"
+          test "$(ls "$tarballs"/*.tgz | wc -l)" -eq "$expected"
 
       # The tarball is the artifact users install: no vault data, no .venv,
       # no __pycache__, and the bundled server must actually be in there.
