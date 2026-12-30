@@ -3,7 +3,9 @@
     "command": "uv",
     "args": ["run", "--directory", "${SERVER_DIR}", "python", "server.py"],
     "env": {
-      "MEMORY_PATH": "${HOME}/.memories"
+      "MEMORY_PATH": "${HOME}/.memories",
+      "MEMORY_VAULTS_CONFIG": "${MEMORY_VAULTS_CONFIG}",
+      "MEMORY_WORKSPACE": "${MEMORY_WORKSPACE}"
     }
   }
 }

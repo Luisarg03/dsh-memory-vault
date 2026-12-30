@@ -34,16 +34,20 @@ from tags import (
     vault_write_lock,
 )
 
-# The type registry is fixed at startup; restart the server to apply edits.
-_registry_maps = build_type_maps(load_type_registry(get_memory_path()))
+def _maps_for_root(root: Path) -> dict:
+    return build_type_maps(load_type_registry(root))
 
-VALID_TYPES: set[str] = _registry_maps["valid_types"]
-_TYPE_DIR_MAP: dict[str, str] = _registry_maps["type_dir_map"]
-_TYPE_LABEL_MAP: dict[str, str] = _registry_maps["type_label_map"]
-_DIR_TO_SINGULAR: dict[str, str] = _registry_maps["dir_to_singular"]
-_LABEL_TO_TYPE = {label: _DIR_TO_SINGULAR[d] for d, label in _TYPE_LABEL_MAP.items()}
-_type_order: list[str] = _registry_maps["type_order"]
-_extraction_types: list[dict] = _registry_maps["extraction_types"]
+
+def __getattr__(name: str):
+    names = {
+        "VALID_TYPES": "valid_types", "_TYPE_DIR_MAP": "type_dir_map",
+        "_TYPE_LABEL_MAP": "type_label_map", "_DIR_TO_SINGULAR": "dir_to_singular",
+        "_type_order": "type_order", "_extraction_types": "extraction_types",
+    }
+    if name in names:
+        return _maps_for_root(get_memory_path())[names[name]]
+    raise AttributeError(name)
+
 
 # Valid source_kind values for Source entries (per raw-source spec)
 SOURCE_KINDS = frozenset({"article", "transcript", "pdf", "video", "link", "other"})
@@ -131,11 +135,11 @@ def _require_regular_file(path: Path, label: str) -> None:
         raise ValueError(f"{label} is not a regular file: {path}")
 
 
-def _preflight_project_index(memory_path: Path, project: str) -> Path:
+def _preflight_project_index(memory_path: Path, project: str, type_order=None) -> Path:
     proj_rel = ("projects", *validate_project_key(project).split("/"))
     final = contained_path(memory_path, *proj_rel, "index.md")
     _require_regular_file(final, "project index")
-    for name in _type_order:
+    for name in (type_order if type_order is not None else _maps_for_root(memory_path)["type_order"]):
         path = contained_path(memory_path, *proj_rel, name)
         if path.exists() and not path.is_dir():
             raise ValueError(f"not a type directory: {path}")
@@ -284,6 +288,7 @@ def _write_okf_file(
     timestamp: str | None = None,
     title: str | None = None,
     extra_fields: dict[str, str] | None = None,
+    type_labels: dict[str, str] | None = None,
 ) -> Path:
     """Write an OKF Markdown file and return its path.
 
@@ -321,7 +326,7 @@ def _write_okf_file(
                 break
             suffix_n += 1
 
-    type_label = _TYPE_LABEL_MAP.get(entry_type, entry_type[:-1].capitalize())
+    type_label = (type_labels if type_labels is not None else _maps_for_root(memory_path)["type_label_map"]).get(entry_type, entry_type[:-1].capitalize())
 
     # OKF v0.1 frontmatter field order: type, title, description, resource,
     # tags, timestamp. Custom fields (project, openspec_change_id, confidence,
@@ -356,7 +361,7 @@ def _write_okf_file(
     return okf_path
 
 
-def _replace_frontmatter_tags(text: str, tags: list[str]) -> str:
+def _replace_frontmatter_tags(text: str, tags: list[str], *, updated_at: str | None = None) -> str:
     """Swap the ``tags:`` frontmatter line, preserving body and all metadata."""
     lines = text.split("\n")
     if not lines or lines[0].rstrip() != "---":
@@ -373,10 +378,19 @@ def _replace_frontmatter_tags(text: str, tags: list[str]) -> str:
             break
     else:
         lines.insert(end, new_line)
+    if updated_at is not None:
+        updated_line = f"updated_at: {json.dumps(updated_at)}"
+        closing = next(index for index in range(1, len(lines)) if lines[index].rstrip() == "---")
+        for index in range(1, closing):
+            if lines[index].partition(":")[0].strip() == "updated_at":
+                lines[index] = updated_line
+                break
+        else:
+            lines.insert(closing, updated_line)
     return "\n".join(lines)
 
 
-def _parse_okf_file_uncached(path: str) -> dict | None:
+def _parse_okf_file_uncached(path: str, labels=None) -> dict | None:
     """Parse an OKF Markdown file. Returns an entry dict or None on failure."""
     try:
         with open(path, encoding="utf-8") as f:
@@ -390,7 +404,7 @@ def _parse_okf_file_uncached(path: str) -> dict | None:
         return None
     fm, end = parsed
 
-    entry_type = _LABEL_TO_TYPE.get(str(fm.get("type", "")))
+    entry_type = dict(labels or _label_pairs(_maps_for_root(get_memory_path()))).get(str(fm.get("type", "")))
     if not entry_type:
         return None
 
@@ -421,7 +435,7 @@ def _parse_okf_file_uncached(path: str) -> dict | None:
         project = parts[-3] if len(parts) >= 3 else ""
 
     return {
-        "id": file_path.stem,
+        "id": str(fm.get("id", file_path.stem)) if entry_type == "profile" else file_path.stem,
         "entry_type": entry_type,
         "project": str(project),
         "content": content,
@@ -431,8 +445,8 @@ def _parse_okf_file_uncached(path: str) -> dict | None:
         "openspec_change_id": fm.get("openspec_change_id") or None,
         "source_url": fm.get("source_url") or None,
         "source_kind": fm.get("source_kind") or None,
-        "created_at": ts,
-        "updated_at": ts,
+        "created_at": str(fm.get("created_at", ts)) if entry_type == "profile" else ts,
+        "updated_at": str(fm.get("updated_at", ts)) if entry_type == "profile" else ts,
     }
 
 
@@ -445,11 +459,12 @@ def _parse_okf_file_cached(
     mtime_ns: int,
     size: int,
     mode: int,
+    labels: frozenset,
 ) -> dict | None:
-    return _parse_okf_file_uncached(path_str)
+    return _parse_okf_file_uncached(path_str, labels)
 
 
-def _parse_okf_file(path: str | Path) -> dict | None:
+def _parse_okf_file(path: str | Path, labels=None) -> dict | None:
     """Cache-fronted OKF parse keyed by identity + metadata of the file.
 
     The Markdown scan path re-parses the same files on every retrieval; this
@@ -478,6 +493,7 @@ def _parse_okf_file(path: str | Path) -> dict | None:
         st.st_mtime_ns,
         st.st_size,
         st.st_mode,
+        labels or _label_pairs(_maps_for_root(get_memory_path())),
     )
     return dict(entry) if entry is not None else None
 
@@ -517,12 +533,30 @@ def _project_excluded(proj: str, exclude: list[str] | tuple[str, ...] | None) ->
     return proj in (exclude or [])
 
 
+def _label_pairs(maps: dict) -> frozenset:
+    return frozenset((label, maps["dir_to_singular"][directory])
+                     for directory, label in maps["type_label_map"].items())
+
+
 class MemoryStore:
     """SQLite + OKF Markdown dual storage. Markdown is source of truth."""
 
     def __init__(self, storage_path: Path):
         self.storage_path = Path(storage_path)
         self._db: sqlite3.Connection | None = None
+        self._identity_cache: dict[tuple, str] = {}
+        self._identity_version: tuple | None = None
+
+    def _load_registry(self) -> None:
+        self.registry = _maps_for_root(self.storage_path)
+        self.valid_types = self.registry["valid_types"]
+        self.type_dirs = self.registry["type_dir_map"]
+        self.type_labels = self.registry["type_label_map"]
+        self.type_order = self.registry["type_order"]
+        self.labels = _label_pairs(self.registry)
+
+    def _parse_okf_file(self, path: str | Path) -> dict | None:
+        return _parse_okf_file(path, self.labels)
 
     # ── tag authority (vocabulary lives at the vault root) ───────────────
 
@@ -566,7 +600,7 @@ class MemoryStore:
         return normalize_tags(tags, self._vocab_readonly(), register=False)
 
     def _type_dir(self, entry_type: str) -> str:
-        return _TYPE_DIR_MAP[entry_type]
+        return self.type_dirs[entry_type]
 
     def _entry_files(self, project: str, entry_type: str) -> list[Path]:
         """Markdown files for one project/type (nested keys like a/b work)."""
@@ -599,7 +633,7 @@ class MemoryStore:
         return self._db
 
     def _check_storage_files(self) -> None:
-        for name in ("memory.db", "memory.db-wal", "memory.db-shm", "memory.db-journal", VOCAB_FILENAME):
+        for name in ("memory.db", "memory.db-wal", "memory.db-shm", "memory.db-journal", "type-registry.yaml", VOCAB_FILENAME):
             _require_regular_file(self.storage_path / name, name)
 
     def initialize(self) -> None:
@@ -607,6 +641,7 @@ class MemoryStore:
         self.storage_path.mkdir(parents=True, exist_ok=True)
         self.storage_path = self.storage_path.resolve(strict=True)
         self._check_storage_files()
+        self._load_registry()
         _ensure_contained_dirs(self.storage_path, "projects")
 
         db_path = self.storage_path / "memory.db"
@@ -693,10 +728,10 @@ class MemoryStore:
         so both layers agree. The response carries final ``tags``,
         ``new_tags`` and any preserved ``invalid_existing`` tags.
         """
-        if entry_type not in VALID_TYPES or entry_type in ("profile", "source"):
+        if entry_type not in self.valid_types or entry_type in ("profile", "source"):
             raise ValueError(
                 f"invalid entry_type: {entry_type!r}. "
-                f"Must be one of {VALID_TYPES - {'profile', 'source'}}"
+                f"Must be one of {self.valid_types - {'profile', 'source'}}"
             )
         if not content or not content.strip():
             raise ValueError("content must not be empty")
@@ -720,7 +755,7 @@ class MemoryStore:
 
         with vault_write_lock(self.storage_path):
             self._check_storage_files()
-            _preflight_project_index(self.storage_path, project)
+            _preflight_project_index(self.storage_path, project, self.type_order)
             existing = self.db.execute(
                 "SELECT * FROM entries WHERE dedup_key = ?", (dedup_key,)
             ).fetchone()
@@ -789,9 +824,10 @@ class MemoryStore:
                     return result
                 else:
                     # 2. Write OKF file (primary storage) only for new entries
-                    okf_type = _TYPE_DIR_MAP[entry_type]
+                    okf_type = self.type_dirs[entry_type]
                     okf_path = _write_okf_file(
                         memory_path=self.storage_path,
+                        type_labels=self.type_labels,
                         project=project,
                         entry_type=okf_type,
                         content=content,
@@ -897,7 +933,7 @@ class MemoryStore:
                         f"outside its expected directory: {relpath!r}"
                     )
             target = contained_path(self.storage_path, *parts)
-            parsed = _parse_okf_file(target)
+            parsed = self._parse_okf_file(target)
             if parsed is None:
                 raise RuntimeError(
                     f"entry Markdown missing for {project}/{entry_type}: "
@@ -911,7 +947,7 @@ class MemoryStore:
             return target
         candidates: list[Path] = []
         for path in self._entry_files(project, entry_type):
-            parsed = _parse_okf_file(path)
+            parsed = self._parse_okf_file(path)
             if parsed is None:
                 continue
             if self._make_dedup_key(entry_type, project, parsed["content"]) != dedup_key:
@@ -974,124 +1010,149 @@ class MemoryStore:
         if commit:
             self.db.commit()
 
+    def _profile_path(self, row: dict) -> Path:
+        project = validate_project_key(row["project"])
+        prefix = ("projects", *project.split("/"), self.type_dirs["profile"])
+        relpath = entry_file_relpath(self.db, row["id"])
+        parts = _validated_relpath_parts(relpath) if relpath else (*prefix, "profile.md")
+        if parts[:-1] != prefix or not parts[-1].endswith(".md"):
+            raise ValueError("profile mapping escapes its project/type")
+        path = contained_path(self.storage_path, *parts)
+        _require_regular_file(path, "profile Markdown")
+        return path
+
+    def _profile_text(self, row: dict) -> str:
+        metadata = {
+            "id": row["id"], "type": self.type_labels[self.type_dirs["profile"]],
+            "title": f"Profile: {row['project']}",
+            "description": f"Synthesized profile for {row['project']}.",
+            "tags": _tags_list(row["tags"]), "timestamp": row["created_at"],
+            "created_at": row["created_at"], "updated_at": row["updated_at"],
+            "project": row["project"],
+        }
+        lines = ["---", *(f"{key}: {json.dumps(value, ensure_ascii=False)}" for key, value in metadata.items()), "---", "", row["content"]]
+        return "\n".join(lines)
+
+    def _profile_document(self, row: dict) -> Path | None:
+        try:
+            validate_project_key(row["project"])
+        except ValueError:
+            if entry_file_relpath(self.db, row["id"]) is None:
+                return None
+            raise
+        path = self._profile_path(row)
+        if not path.exists():
+            if entry_file_relpath(self.db, row["id"]):
+                raise ValueError("mapped profile Markdown is missing; restore or reconcile a copy")
+            return None
+        parsed = self._parse_okf_file(path)
+        if not parsed or parsed["entry_type"] != "profile" or parsed["id"] != row["id"] or parsed["project"] != row["project"]:
+            raise ValueError("profile Markdown identity conflict; reconcile a copy")
+        return path
+
+    def materialize_profiles(self) -> int:
+        """Export legacy DB-only profiles without changing entry rows or identities."""
+        created = []
+        with vault_write_lock(self.storage_path):
+            self._check_storage_files()
+            try:
+                with self.db:
+                    for row in self.db.execute("SELECT * FROM entries WHERE entry_type = 'profile'").fetchall():
+                        data = dict(row)
+                        path = self._profile_document(data)
+                        if path is None:
+                            path = self._profile_path(data)
+                            relative = file_relpath_for(self.storage_path, path)
+                            _ensure_contained_dirs(self.storage_path, *relative.split("/")[:-1])
+                            created.append(path)
+                            atomic_write_text(path, self._profile_text(data))
+                        elif self._parse_okf_file(path)["content"] != "\n".join(data["content"].splitlines()).strip():
+                            raise ValueError("profile Markdown and database diverge; reconcile a copy")
+                        set_entry_file(self.db, data["id"], file_relpath_for(self.storage_path, path))
+                return len(created)
+            except BaseException:
+                for path in created:
+                    path.unlink(missing_ok=True)
+                raise
+
     def upsert_profile(
         self,
         project: str,
         content: str,
         tags: list[str] | None = None,
     ) -> dict:
-        """Insert or update a profile entry for a project.
-
-        Profiles deduplicate by ``(project, entry_type)``, not by content hash.
-        Each project has at most one profile. No OKF file is written — profiles
-        are DB-only internal metadata. Content is replaced wholesale while tags
-        union stored + incoming (``[]``/``None`` never deletes).
-        """
+        """Persist one replaceable OKF profile per project and update its index."""
         if not content or not content.strip():
             raise ValueError("content must not be empty")
         project = validate_project_key(project)
-
-        dedup_key = f"profile:{project}"
         now = datetime.now(timezone.utc).isoformat()
-        entry_type = "profile"
         vocab_file = self.storage_path / VOCAB_FILENAME
         committed = False
-
+        path = None
+        original = None
+        written = False
         with vault_write_lock(self.storage_path):
             self._check_storage_files()
-            # Backup the vocabulary under the lock so a concurrent writer's
-            # newer vocab is never clobbered by our rollback.
-            vocab_backup = (
-                vocab_file.read_text(encoding="utf-8") if vocab_file.exists() else None
-            )
+            _preflight_project_index(self.storage_path, project, self.type_order)
+            vocab_backup = vocab_file.read_bytes() if vocab_file.exists() else None
             try:
-                canonical, new_tags = self._normalize_for_store(tags)
-
                 existing = self.db.execute(
-                    "SELECT * FROM entries WHERE project = ? AND entry_type = ?",
-                    (project, entry_type),
+                    "SELECT * FROM entries WHERE project = ? AND entry_type = 'profile'", (project,),
                 ).fetchone()
-
+                canonical, new_tags = self._normalize_for_store(tags)
+                invalid_hist = []
+                all_new = new_tags
                 if existing:
-                    stored = _tags_list(existing["tags"])
-                    valid_hist, invalid_hist = split_valid(stored)
+                    data = dict(existing)
+                    valid_hist, invalid_hist = split_valid(_tags_list(data["tags"]))
                     vocab = load_vocabulary(self.storage_path)
-                    exist_canon, exist_new = normalize_tags(
-                        valid_hist, vocab, register=True
-                    )
+                    base, exist_new = normalize_tags(valid_hist, vocab, register=True)
                     if exist_new:
                         save_vocabulary(self.storage_path, vocab)
-                    base = stable_union(exist_canon, [])
-                    for old in invalid_hist:
-                        if old not in base:
-                            base.append(old)
-                    final_tags = stable_union(base, canonical)
+                    final_tags = stable_union(stable_union(base, invalid_hist), canonical)
                     all_new = stable_union(exist_new, new_tags)
-                    self.db.execute(
-                        """UPDATE entries
-                           SET content = ?, tags = ?, updated_at = ?
-                           WHERE project = ? AND entry_type = ?""",
-                        (content, json.dumps(final_tags), now, project, entry_type),
-                    )
-                    self.db.commit()
-                    committed = True
-                    row = self.db.execute(
-                        "SELECT * FROM entries WHERE project = ? AND entry_type = ?",
-                        (project, entry_type),
-                    ).fetchone()
-                    result = dict(row)
-                    result["created"] = False
-                    result["updated"] = True
+                    self._profile_document(data)
                 else:
-                    entry_id = str(uuid.uuid4())
-                    self.db.execute(
-                        """INSERT INTO entries
-                           (id, entry_type, project, content, tags, confidence,
-                            openspec_change_id, dedup_key, created_at, updated_at)
-                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                        (
-                            entry_id,
-                            entry_type,
-                            project,
-                            content,
-                            json.dumps(canonical),
-                            1.0,
-                            None,
-                            dedup_key,
-                            now,
-                            now,
-                        ),
-                    )
-                    self.db.commit()
-                    committed = True
-                    row = self.db.execute(
-                        "SELECT * FROM entries WHERE id = ?", (entry_id,)
-                    ).fetchone()
-                    result = dict(row)
-                    result["created"] = True
-                    result["updated"] = False
-                    final_tags, all_new, invalid_hist = canonical, new_tags, []
-                result["tags"] = final_tags
-                result["new_tags"] = all_new
-                result["invalid_existing"] = invalid_hist
-                return result
+                    data = {"id": str(uuid.uuid4()), "entry_type": "profile", "project": project,
+                            "confidence": 1.0, "openspec_change_id": None,
+                            "dedup_key": f"profile:{project}", "created_at": now}
+                    final_tags = canonical
+                data.update(content=content, tags=json.dumps(final_tags), updated_at=now)
+                path = self._profile_path(data)
+                if path.exists():
+                    if existing is None:
+                        raise ValueError("unindexed profile Markdown exists; rebuild a copy first")
+                    original = path.read_text(encoding="utf-8")
+                relative = file_relpath_for(self.storage_path, path)
+                _ensure_contained_dirs(self.storage_path, *relative.split("/")[:-1])
+                atomic_write_text(path, self._profile_text(data))
+                written = True
+                if existing:
+                    self.db.execute("UPDATE entries SET content = ?, tags = ?, updated_at = ? WHERE id = ?",
+                                    (content, data["tags"], now, data["id"]))
+                else:
+                    self._insert_row(data["id"], "profile", project, content, data["tags"], 1.0,
+                                     None, data["dedup_key"], now, now, commit=False)
+                set_entry_file(self.db, data["id"], relative)
+                self.db.commit()
+                committed = True
+                self._regenerate_project_index(project)
+                data.update(created=existing is None, updated=existing is not None, tags=final_tags,
+                            new_tags=all_new, invalid_existing=invalid_hist)
+                return data
             except BaseException:
-                # Once the DB is committed the vocab must NOT be rolled back —
-                # the row survives and stale vocab would clobber newer writes.
                 if committed:
                     raise
-                try:
-                    self.db.rollback()
-                except Exception:
-                    pass
-                try:
-                    if vocab_backup is None:
-                        if vocab_file.exists():
-                            vocab_file.unlink()
+                self.db.rollback()
+                if path is not None and written:
+                    if original is None:
+                        path.unlink(missing_ok=True)
                     else:
-                        atomic_write_text(vocab_file, vocab_backup)
-                except OSError:
-                    pass
+                        atomic_write_text(path, original)
+                if vocab_backup is None:
+                    vocab_file.unlink(missing_ok=True)
+                else:
+                    atomic_write_text(vocab_file, vocab_backup.decode("utf-8"))
                 raise
 
     def store_source(
@@ -1171,6 +1232,7 @@ class MemoryStore:
                 try:
                     created_path = _write_okf_file(
                         memory_path=self.storage_path,
+                        type_labels=self.type_labels,
                         project=None,
                         entry_type="raw",
                         content=content or "",
@@ -1266,7 +1328,7 @@ class MemoryStore:
                 continue
         entries: list[dict] = []
         for f in sorted(files, key=lambda p: p.name, reverse=True):
-            entry = _parse_okf_file(f)
+            entry = self._parse_okf_file(f)
             if entry:
                 entry["project"] = ""
                 entries.append(entry)
@@ -1292,9 +1354,9 @@ class MemoryStore:
         if entry_type == "source":
             return
         if entry_type:
-            wanted = {_TYPE_DIR_MAP.get(entry_type, entry_type + "s")}
+            wanted = {self.type_dirs.get(entry_type, entry_type + "s")}
         else:
-            wanted = set(_TYPE_DIR_MAP.values())
+            wanted = set(self.type_dirs.values())
         try:
             st = os.lstat(projects_dir)
         except OSError:
@@ -1388,6 +1450,11 @@ class MemoryStore:
         out = []
         for r in self.db.execute(sql, params).fetchall():
             d = dict(r)
+            path = self._profile_document(d)
+            if path is not None:
+                parsed = self._parse_okf_file(path)
+                for field in ("content", "tags", "created_at", "updated_at"):
+                    d[field] = parsed[field]
             if _project_excluded(d["project"], excludes):
                 continue
             if canon_tags and not any(
@@ -1496,15 +1563,15 @@ class MemoryStore:
 
         results: list[dict] = []
         for key, md in self._iter_project_files(project, entry_type, excludes):
-            entry = _parse_okf_file(md)
-            if entry:
+            entry = self._parse_okf_file(md)
+            if entry and entry["entry_type"] not in ("profile", "source"):
                 entry["project"] = key
                 results.append(entry)
 
         # Sources are opt-in only (entry_type='source', no project filter).
         if entry_type == "source":
             results.extend(self._scan_sources())
-        elif include_profiles and entry_type in (None, "profile"):
+        elif entry_type == "profile" or (include_profiles and entry_type is None):
             results.extend(self._profile_rows(project, excludes, []))
 
         if canon_tags:
@@ -1516,7 +1583,48 @@ class MemoryStore:
             ]
 
         results.sort(key=lambda r: r.get("updated_at", ""), reverse=True)
-        return results[:max_results]
+        results = results[:max_results]
+        memories = [entry for entry in results if entry["entry_type"] not in ("profile", "source")]
+        if not memories:
+            return results
+        version = (self.db, self.db.total_changes, self.db.execute("PRAGMA data_version").fetchone()[0])
+        if self._identity_version != version:
+            self._identity_cache.clear()
+            self._identity_version = version
+        cache = {} if self.db.in_transaction else self._identity_cache
+        pending = []
+        for entry in memories:
+            key = (entry["project"], entry["entry_type"], entry["id"], entry["content"])
+            if key in cache:
+                entry["id"] = cache[key]
+            else:
+                pending.append((key, entry))
+        for offset in range(0, len(pending), 200):
+            group = pending[offset:offset + 200]
+            by_path = {
+                f"projects/{entry['project']}/{self.type_dirs[entry['entry_type']]}/{entry['id']}.md": entry
+                for _, entry in group
+            }
+            by_key = {self._make_dedup_key(entry["entry_type"], entry["project"], entry["content"]): entry for _, entry in group}
+            placeholders = ",".join("?" * len(group))
+            key_placeholders = ",".join("?" * len(by_key))
+            indexed = self.db.execute(
+                "SELECT f.relpath, e.id, e.dedup_key FROM entry_files f "
+                f"JOIN entries e ON e.id = f.entry_id WHERE f.relpath IN ({placeholders}) "
+                "UNION ALL SELECT NULL, e.id, e.dedup_key FROM entries e "
+                "LEFT JOIN entry_files f ON f.entry_id = e.id "
+                f"WHERE e.dedup_key IN ({key_placeholders}) AND f.entry_id IS NULL",
+                [*by_path, *by_key],
+            )
+            for row in indexed:
+                entry = by_path.get(row["relpath"]) if row["relpath"] is not None else by_key.get(row["dedup_key"])
+                if entry is not None:
+                    entry["id"] = row["id"]
+            if len(cache) + len(group) > 50_000:
+                cache.clear()
+            for key, entry in group:
+                cache[key] = entry["id"]
+        return results
 
     def list_tags(
         self,
@@ -1561,8 +1669,8 @@ class MemoryStore:
         # Many entries have the same tag list; decode each distinct list once.
         tag_lists: Counter[str] = Counter()
         for _key, md in self._iter_project_files(project, None, excludes):
-            entry = _parse_okf_file(md)
-            if entry:
+            entry = self._parse_okf_file(md)
+            if entry and entry["entry_type"] not in ("profile", "source"):
                 tag_lists[entry["tags"]] += 1
         for prow in self._profile_rows(project, excludes, []):
             tag_lists[prow["tags"]] += 1
@@ -1676,7 +1784,7 @@ class MemoryStore:
                         f"profile id mismatch for project {project!r}: "
                         "refusing to retag"
                     )
-                target = ("profile", dict(row), None)
+                target = ("profile", dict(row), self._profile_document(dict(row)))
             elif entry_type == "source":
                 if project is not None and project != "":
                     raise ValueError(
@@ -1713,7 +1821,7 @@ class MemoryStore:
                         f"{rel!r}"
                     )
                 src_file = contained_path(self.storage_path, *rel_parts)
-                parsed = _parse_okf_file(src_file)
+                parsed = self._parse_okf_file(src_file)
                 if parsed is None or parsed["entry_type"] != "source":
                     raise RuntimeError(f"missing or invalid Source Markdown: {rel}")
                 if parsed["content"] != "\n".join(row["content"].splitlines()).strip():
@@ -1728,7 +1836,7 @@ class MemoryStore:
                     )
                 target = ("source", dict(row), src_file)
             else:
-                if entry_type not in VALID_TYPES:
+                if entry_type not in self.valid_types:
                     raise ValueError(f"invalid entry_type: {entry_type!r}")
                 if project is None or not isinstance(project, str) or project == "":
                     raise ValueError("project is required for memory tags")
@@ -1811,7 +1919,7 @@ class MemoryStore:
                     )
                     atomic_write_text(
                         file_path,
-                        _replace_frontmatter_tags(file_text, after),
+                        _replace_frontmatter_tags(file_text, after, updated_at=now if entry_type == "profile" else None),
                     )
                 self.db.execute(
                     "UPDATE entries SET tags = ?, updated_at = ? WHERE id = ?",
@@ -1891,6 +1999,8 @@ class MemoryStore:
         silent wrong answer. Pass ``entry_type`` to use it as a recency query.
         """
         entry_type = entry_type or "profile"
+        if entry_type == "profile":
+            return sorted(self._profile_rows(project, [], []), key=lambda row: row["updated_at"], reverse=True)[:10]
         sql = "SELECT * FROM entries WHERE project = ? AND entry_type = ?"
         params: list = [project, entry_type]
         sql += " ORDER BY updated_at DESC LIMIT 10"
@@ -1899,7 +2009,7 @@ class MemoryStore:
 
     def _regenerate_project_index(self, project: str) -> None:
         """Regenerate the project's derived index while holding the writer lock."""
-        final_path = _preflight_project_index(self.storage_path, project)
+        final_path = _preflight_project_index(self.storage_path, project, self.type_order)
         proj_dir = final_path.parent
 
         now = datetime.now(timezone.utc).isoformat()
@@ -1915,11 +2025,11 @@ class MemoryStore:
             "",
             f"# {project}\n",
         ]
-        for tdir in _type_order:
+        for tdir in self.type_order:
             tpath = proj_dir / tdir
             if not tpath.is_dir():
                 continue
-            label = _TYPE_LABEL_MAP.get(tdir, tdir.capitalize())
+            label = self.type_labels.get(tdir, tdir.capitalize())
             entries = sorted(
                 (f for f in tpath.iterdir() if f.suffix == ".md"),
                 key=lambda p: p.name,
@@ -1929,7 +2039,7 @@ class MemoryStore:
                 continue
             lines.append(f"## {label}\n")
             for f in entries:
-                parsed = _parse_okf_file(f)
+                parsed = self._parse_okf_file(f)
                 if not parsed:
                     continue
                 rel = f"{tdir}/{f.name}"

@@ -2,6 +2,30 @@
 
 How versions of this stack map to commits, and how to tag a new release.
 
+## Release 0.6.0
+
+All four npm packages remain versioned together:
+`@luisarg/memory-mcp`, `@luisarg/memory-auto`, `@luisarg/memory-pi` and
+`@luisarg/memory-opencode`.
+
+- Opt-in, workspace-bound multi-vault routing with explicit read/write permissions,
+  administrative setup and migration tools, and no implicit global fallback.
+- One-call, bounded `get_context` recall and reconstructible OKF Markdown profiles.
+- Consistent stored IDs across scans, full-text search, export and context, with
+  bounded identity lookups and write-aware cache invalidation.
+- Checkpoints reuse known context and tags, avoid routine read-back, and commit
+  a vault only when explicitly requested.
+- Bundled runtime and skill updates, plus synthetic routing, migration, profile,
+  identity and packaging regression coverage.
+
+Existing legacy vaults are not migrated automatically. Follow
+[the multi-vault guide](multi-vault.md) for explicit administration, backups and
+cutover. Reconnect existing MCP server processes after changing bindings or
+upgrading runtime code; a new chat can reuse an older process and is not enough.
+Do not repeat a successful checkpoint merely because another connection needs
+reconnecting. Performance measurements and their limits are in
+[the retrieval report](perf-retrieval.md).
+
 ## Tag scheme
 
 One **annotated tag per suite release**, named `v<version>`:

@@ -53,7 +53,7 @@ export function versionProblems(files) {
 export const SERVER_FILES = [
   '__init__.py', 'cli.py', 'launcher.mjs', 'mcp-servers.json', 'pip_bootstrap.py',
   'pyproject.toml', 'rebuild_index.py', 'registry.py', 'requirements.txt', 'server.py',
-  'store.py', 'tags.py', 'uv.lock', 'vault_ops.py',
+  'store.py', 'tags.py', 'uv.lock', 'vault_ops.py', 'routing.py', 'vault_admin.py', 'migration.py',
 ]
 const SERVER_TARBALL_FILES = new Set(SERVER_FILES.map(file => `package/server/${file}`))
 
@@ -75,7 +75,9 @@ export const REQUIRED_DSH_FILES = [
 /** Plus: an adapter's skills (bundled with the tool prefix rewritten). */
 export const REQUIRED_ADAPTER_FILES = [
   ...REQUIRED_TARBALL_FILES,
+  'package/vault/type-registry.yaml',
   'package/skills/brain/SKILL.md',
+  'package/skills/brain/references/legacy.md',
   'package/skills/checkpoint/SKILL.md',
   'package/skills/checkpoint-auto/SKILL.md',
 ]
@@ -131,9 +133,9 @@ export function tarballProblems(files, dir = 'packages/memory-mcp') {
     }
   }
   // A tarball far below this means the bundling step silently no-op'd; 0.1.0
-  // shipped 7 files that way and nothing caught it. Adapters carry no dist/ or
-  // vault starter, so their floor is lower.
-  const min = DSH_PACKAGES.has(dir) ? 20 : 12
+  // shipped 7 files that way and nothing caught it. Adapters carry no dist/,
+  // so their floor is lower.
+  const min = DSH_PACKAGES.has(dir) ? Math.max(20, REQUIRED_DSH_FILES.length + 1) : 12
   if (files.length < min) problems.push(`only ${files.length} files (expected >= ${min})`)
   return problems
 }

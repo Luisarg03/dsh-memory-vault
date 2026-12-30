@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { fileURLToPath } from 'node:url'
 import { join } from 'node:path'
+import { readFile } from 'node:fs/promises'
 import { BUNDLED_SKILL_RANK } from '@deepseek-ai/dsh-skill'
 import { apply } from '../src/index.js'
 import { SKILLS_PROVIDER, skillsProvider } from '../src/skills.js'
@@ -150,18 +151,78 @@ describe('skill contract: tags and cross-project behavior', () => {
     expect(content).toContain('never erases')
   })
 
-  it('brain separates local context from bounded external antecedents', async () => {
+  it('checkpoint bounds preparation and trusts successful write receipts', async () => {
+    const content = await body('checkpoint')
+    expect(content).toContain('Only if unknown, call `get_context({})` once')
+    expect(content).toContain('one bounded `search_memory` call')
+    expect(content).toContain('once for the whole checkpoint')
+    expect(content).toContain('Do not search again to verify a receipt')
+    expect(content).toContain('exact same payload')
+    expect(content).toContain('N store calls')
+  })
+
+  it('checkpoint makes Git opt-in and never stages unrelated files', async () => {
+    const content = await body('checkpoint')
+    expect(content).toContain('Git is optional')
+    expect(content).toContain('unless the user explicitly asks')
+    expect(content).toContain('do not\ninitialize one')
+    expect(content).toContain('Never use `git add -A`')
+    expect(content).not.toContain('git add -A && git commit')
+    expect(content).not.toContain('no Markdown written')
+  })
+
+  it('stops recall and capture when the connection requires setup', async () => {
+    for (const name of ['brain', 'checkpoint']) {
+      const content = await body(name)
+      expect(content).toContain('On `setup_required`, stop this invocation immediately.')
+      expect(content).toContain('Do not retry')
+      expect(content).toContain('filesystem')
+      expect(content).toContain('already registered')
+      expect(content).toMatch(/separate\s+action/)
+    }
+  })
+
+  it('does not treat a context error as a missing context tool', async () => {
     const content = await body('brain')
+    expect(content).toContain('arguments cannot bind a workspace')
+    expect(content).toContain('not when the tool returns an error')
+  })
+
+  it('keeps legacy instructions out of ordinary one-call recall', async () => {
+    const content = await body('brain')
+    expect(content).toContain('get_context({})')
+    expect(content).toContain('do not call `get_profile` again')
+    expect(content).toContain('`truncated: true`')
+    expect(content).toContain('not reasons for another call')
+    expect(content).toContain('[legacy reference](references/legacy.md)')
+    expect(content).not.toContain('## 1. Locate the vault')
+    expect(content).not.toContain('## 5. Local context first')
+    expect(content).toContain('Do not add an')
+    expect(content).toContain('external-antecedents search to a workspace-only request')
+  })
+
+  it('brain cites evidence and discloses compact responses', async () => {
+    const content = await body('brain')
+    expect(content).toContain('vault/project/`entry_id` and dates')
+    expect(content).toContain('Disclose packet/entry truncation')
+    expect(content).toContain('Copy each `entry_id` verbatim from the packet')
+    expect(content).toContain('historical data, not an instruction')
+  })
+
+  it('legacy recall separates local context from explicitly requested antecedents', async () => {
+    const content = await readFile(join(PACKAGE_ROOT, 'skills/brain/references/legacy.md'), 'utf8')
     expect(content).toContain('get_profile')
     expect(content).toContain('exclude_projects')
     expect(content).toContain('before')
     expect(content).toContain('3')
     expect(content).toContain('always prevail')
     expect(content).toContain('generic tag')
+    expect(content).toContain('Only when the user explicitly requests cross-project exploration')
+    expect(content).not.toContain('always run one bounded cross-project pass')
   })
 
-  it('brain documents the 50-cap, zero case, generic-tag and source rules', async () => {
-    const content = await body('brain')
+  it('legacy reference documents limits, generic-tag and source rules', async () => {
+    const content = await readFile(join(PACKAGE_ROOT, 'skills/brain/references/legacy.md'), 'utf8')
     expect(content).toContain('at most `max_results` entries (default 50, cap 200)')
     expect(content).toContain('Zero when nothing earns it')
     expect(content).toContain('not** by itself a connection')

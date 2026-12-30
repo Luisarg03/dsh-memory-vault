@@ -76,7 +76,7 @@ export function apply(ctx: Context, config: Config) {
     cpSync(bundledServer, serverDir, { recursive: true, force: true })
     if (firstBoot) console.log(`[memory-mcp] installed memory-vault-server -> ${serverDir}`)
   }
-  if (ensure(memoryPath, join(packageRoot, 'vault'), 'type-registry.yaml')) {
+  if (!process.env.MEMORY_VAULTS_CONFIG && ensure(memoryPath, join(packageRoot, 'vault'), 'type-registry.yaml')) {
     console.log(`[memory-mcp] installed vault starter -> ${memoryPath}`)
   }
   if (!existsSync(join(serverDir, 'server.py'))) {

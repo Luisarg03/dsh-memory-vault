@@ -29,7 +29,7 @@ derived from it.
 
 | | |
 |---|---|
-| **10 MCP tools** | `search_memory` · `store_decision` · `store_fact` · `store_learning` · `store_convention` · `store_profile` · `store_source` · `export_memories` · `get_profile` · `ping` |
+| **13 MCP tools** | `get_context` · `search_memory` · `list_tags` · `update_memory_tags` · `store_decision` · `store_fact` · `store_learning` · `store_convention` · `store_profile` · `store_source` · `export_memories` · `get_profile` · `ping` |
 | **3 commands** | `/brain` and `/checkpoint` ship with `memory-mcp`; `/checkpoint-auto` ships with `memory-auto` |
 | **Automatic capture** | digests on git commit, compaction, idle and session end — extracted in-process through the harness's own LLM service |
 | **A vault** | OKF bundle with per-type templates, a type registry and a tag vocabulary; runtime data is created on first use |
@@ -59,7 +59,7 @@ dsh --profile web --dump-config | grep -A8 memory
 
 > **Upgrading to 0.4.0** does not require a manual reindex. If you need to rebuild the
 > index, [back up and test a copy first](docs/central-zone.md#reindexado-con-copia-verificable).
-> The rebuild preserves SQLite-only profiles and reports ambiguous entries instead of merging them.
+> Profiles are stored as OKF Markdown too. Materialize legacy SQLite-only profiles on a verified copy before migration; rebuild reports ambiguous entries instead of merging them.
 
 > **Upgrading from 0.1.5**: the default vault moved from `$DSH_HOME/memory-vault` to
 > `~/.memories` (the central zone in [`docs/central-zone.md`](docs/central-zone.md)). Entries
@@ -123,7 +123,7 @@ copying anything into a skill directory:
 | Command | Ships with | What it does |
 |---|---|---|
 | `/brain` | `memory-mcp` | Reads the vault: topic search, recall by project, profile, full export |
-| `/checkpoint` | `memory-mcp` | Captures the session as `decision`/`fact`/`learning`/`convention` entries, then commits the vault |
+| `/checkpoint` | `memory-mcp` | Captures the session as `decision`/`fact`/`learning`/`convention` entries; Git commit only on explicit request |
 | `/checkpoint-auto` | `memory-auto` | Explains and steers the automatic capture: triggers, the `[memory-checkpoint]` marker, the knobs |
 
 They register at DSH's **bundled** rank, the weakest in the local discovery table, so a skill of
@@ -141,6 +141,12 @@ name, description and usage guidance, so it works in both places.
 external CLI and no stored key. Set `enabled: false` in the plugin config to turn it off.
 
 ## Configuration
+
+**Optional multi-vault routing and fast recall:** `get_context` retrieves bounded
+project context in one call. Bind workspaces to authorized vaults with the local
+administration CLI; enable with `MEMORY_VAULTS_CONFIG` and `MEMORY_WORKSPACE`.
+Explicit cross-project searches remain supported inside the authorized scope.
+Nothing migrates automatically; see [multi-vault setup and migration](docs/multi-vault.md).
 
 DSH does **not** chdir: the launch directory is irrelevant and paths are absolute. They resolve
 in this order:

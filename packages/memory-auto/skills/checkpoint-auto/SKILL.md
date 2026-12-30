@@ -12,6 +12,17 @@ whenToUse: "/checkpoint-auto — what the automatic capture does, and its knobs"
 
 # Automatic capture (memory-auto)
 
+## Routed connections
+
+With `MEMORY_VAULTS_CONFIG`, `MEMORY_WORKSPACE` pins one workspace per connection.
+An unbound/different workspace or changed routing configuration pauses capture
+without advancing its pending cursor; configure explicitly and reconnect/start
+a fresh session. The confirmed binding selects the project; no basename fallback.
+Entries marked `routing_conflict: true` wait for user confirmation without being
+written. Tags never select another vault. This is a safety signal, not a promise
+of infallible semantic classification. Existing session history remains the source
+for a later manual checkpoint; no durable background queue is created.
+
 This plugin captures memory **without being asked**. This skill explains what it does and
 how to steer it. The writing procedure itself lives in `/checkpoint` — same entry types,
 same selection rules; load that one to actually write entries.
@@ -47,6 +58,10 @@ four seconds; forced process termination may still lose a pending capture.
 Automatic and manual capture write to the same vault. Always search before writing — that
 is step 3 of `/checkpoint`. A manual `/checkpoint` right after an automatic one should
 normally add nothing: say so instead of writing a second copy of the same thing.
+Reuse known context, search results and tags rather than repeating preparation
+for each candidate. Successful MCP writes complete capture; Git is optional and
+requires an explicit commit request. Do not run read-back searches for every
+successful write unless the user requests verification or a receipt is invalid.
 
 ## Knobs
 

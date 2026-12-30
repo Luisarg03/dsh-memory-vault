@@ -134,7 +134,7 @@ describe('tarball contents', () => {
   })
 
   it('rejects a suspiciously small tarball', () => {
-    expect(tarballProblems(REQUIRED_DSH_FILES).some((p) => p.includes('expected >= 20'))).toBe(true)
+    expect(tarballProblems(REQUIRED_DSH_FILES).some((p) => p.includes('expected >='))).toBe(true)
   })
 
   it('accepts a well-formed adapter tarball and demands its skills', () => {
@@ -221,6 +221,18 @@ describe('bundled adapter skills', () => {
     { pkg: 'packages/memory-pi', prefix: 'mcp__memory-server__*' },
     { pkg: 'packages/memory-opencode', prefix: 'memory-server_*' },
   ]
+
+  it('ships legacy recall as a separate, optional skill reference', () => {
+    for (const { pkg } of adapterSkills) {
+      const skill = readFileSync(join(ROOT, pkg, 'skills/brain/SKILL.md'), 'utf8')
+      const legacy = readFileSync(join(ROOT, pkg, 'skills/brain/references/legacy.md'), 'utf8')
+      expect(skill).toContain('[legacy reference](references/legacy.md)')
+      expect(skill).not.toContain('## 1. Locate the vault')
+      expect(legacy).toContain('Only when the user explicitly requests cross-project exploration')
+      expect(legacy).not.toContain('mcp__memory__')
+      expect(legacy).not.toContain('named `memory`')
+    }
+  })
 
   it('generates every adapter skill with that adapter\'s server name and prefix', () => {
     for (const { pkg, prefix } of adapterSkills) {

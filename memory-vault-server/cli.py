@@ -32,3 +32,9 @@ def validate_storage_path(path: str) -> None:
     if not p.is_dir():
         print(f"ERROR: Memory storage path is not a directory: {path}", file=sys.stderr)
         sys.exit(1)
+
+
+if __name__ == "__main__":
+    from vault_admin import main
+
+    raise SystemExit(main())

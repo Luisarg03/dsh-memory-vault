@@ -38,7 +38,8 @@ DeepSeek Harness (web / headless)  ← plugins and services in the profile proce
   stdio. No external CLI and no stored credentials.
 - **memory-vault-server** (`memory-vault-server/`) is a Python MCP server:
   SQLite (WAL + FTS5) as a derived search index over Markdown OKF files, which
-  remain the source of truth. It exposes 10 tools: `search_memory`,
+  remain the source of truth. Profiles are also OKF Markdown with stable IDs.
+  It exposes 13 tools: `get_context`, `search_memory`, `list_tags`, `update_memory_tags`,
   `store_decision`, `store_fact`, `store_learning`, `store_convention`,
   `store_profile`, `store_source`, `export_memories`, `get_profile`, `ping`.
   Both bundles bootstrap it under the harness home: the server directory is

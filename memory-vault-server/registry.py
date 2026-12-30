@@ -104,7 +104,7 @@ def _validate_registry(types: list[dict[str, Any]]) -> None:
                 )
 
 
-@lru_cache(maxsize=1)
+@lru_cache(maxsize=64)
 def load_type_registry(bundle_root: Path) -> list[dict[str, Any]]:
     """Load and validate the type registry from bundle_root/type-registry.yaml.
 

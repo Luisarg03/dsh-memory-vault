@@ -58,6 +58,10 @@ jobs:
           cd memory-vault-server
           uv run --locked python test_retrieval_caches.py
           uv run --locked python test_get_profile.py
+          uv run --locked python test_profile_markdown.py
+          uv run --locked python test_routing.py
+          uv run --locked python test_migration.py
+          uv run --locked python test_vault_ops.py
           uv run --locked python test_tags_maintenance.py
           uv run --locked python test_project_containment.py
           uv run --locked python test_registry_containment.py

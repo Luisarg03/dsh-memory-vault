@@ -111,6 +111,9 @@ async function ensurePipEnv(dir, platform = process.platform) {
 }
 
 export async function startLauncher(dir = DIR) {
+  if (process.env.MEMORY_VAULTS_CONFIG && !process.env.MEMORY_WORKSPACE) {
+    process.env.MEMORY_WORKSPACE = process.cwd()
+  }
   const preflight = await prepareUv(dir)
   if (preflight.aborted || stopSignal) return { aborted: true }
   const withUv = preflight.ok
