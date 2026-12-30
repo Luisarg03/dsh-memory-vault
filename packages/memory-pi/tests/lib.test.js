@@ -56,8 +56,8 @@ describe('loadSpec', () => {
 
   it('reads the bundled spec', () => {
     const spec = loadSpec(PKG_DIR)
-    expect(spec.command).toBe('uv')
-    expect(spec.args).toContain('server.py')
+    expect(spec.command).toBe('${NODE_BINARY}')
+    expect(spec.args).toEqual(['${SERVER_DIR}/runtime.mjs'])
   })
 
   it('throws a build hint when the bundle is missing', () => {
@@ -73,8 +73,8 @@ describe('extension registration', () => {
     expect(calls).toHaveLength(1)
     const [name, config] = calls[0]
     expect(name).toBe(SERVER_NAME)
-    expect(config.command).toBe('uv')
-    expect(config.args).toEqual(['run', '--directory', SERVER_DIR, 'python', 'server.py'])
+    expect(config.command).toBe(process.execPath)
+    expect(config.args).toEqual([join(SERVER_DIR, 'runtime.mjs')])
     expect(config.env.MEMORY_PATH).toBe(`${process.env.HOME ?? ''}/.memories`)
     expect(config.description).toMatch(/memory vault/i)
   })

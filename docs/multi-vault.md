@@ -25,10 +25,17 @@ There is no global content database; every vault owns its Markdown, vocabulary
 and SQLite index. Profiles use `projects/<project>/profiles/profile.md`, including
 their stable ID, creation and update dates.
 
+Version 0.7.0 provides the host-independent `memory-vault` executable in
+`packages/memory-server/bin/memory-vault.mjs`. After bundling, Codex can run it
+directly with `serve --registry /absolute/vaults.json`. The PI/OpenCode adapters
+use the same `server/runtime.mjs` entry point; published 0.6.0 adapters still use
+the older direct-uv startup. See the [standalone guide](../packages/memory-server/README.md).
+
 For Codex, configure its normal MCP transport to run `node` with the absolute
-`server/launcher.mjs` path and `MEMORY_VAULTS_CONFIG` in its environment. Keep the
+runtime executable path and registry argument/environment. Keep any existing
 skills plugin separate: native `memory-vault:brain` and `memory-vault:checkpoint`
-remain available through the skills selector. Reinstall skills through the native
+remain available through the skills selector; no skills plugin is required for
+ordinary MCP tool calls. Reinstall skills through the native
 plugin manager rather than editing installed caches. Reconnect the MCP server
 after updating a transport or binding. A new chat can reuse an existing server
 process, so opening another chat alone does not guarantee a fresh binding. If
@@ -124,7 +131,7 @@ Configure these two environment variables on the **MCP server process**:
 ```sh
 export MEMORY_VAULTS_CONFIG="$HOME/.config/dsh-memory-vault/vaults.json"
 export MEMORY_WORKSPACE=/absolute/repository
-node /absolute/server/launcher.mjs
+node /absolute/server/runtime.mjs
 ```
 
 OpenCode and PI translate both variables from the canonical server spec. DSH's

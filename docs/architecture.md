@@ -1,54 +1,61 @@
 # Architecture
 
-`dsh-memory-vault` is a persistent OKF memory stack for
-[DeepSeek Harness](https://deepseek-harness.github.io/deepseek-harness/) (DSH).
-Everything installs through the standard plugin flow: each Cordis bundle
-declares a `dsh.bundle` manifest and mounts with
-`dsh plugin --profile <name> add <package>`.
+The memory server is independent of the coding client and model provider.
+`@luisarg/memory-server` is the standalone distribution introduced in 0.7.0.
+DSH, PI and OpenCode packages are optional integrations, not core dependencies.
 
 ## Component overview
 
-![Stack architecture](diagrams/stack.png?v=2)
-<sub>[Interactive version](diagrams/stack.html)</sub>
+```text
+Codex / PI / OpenCode / DSH / another MCP stdio client
+                         │
+                         ▼
+                memory-vault executable
+       safe single-vault setup or explicit registry
+            shared uv / pip environment launcher
+                         │ stdio
+                         ▼
+             Python memory-vault-server
+          13 tools · routing · authorization
+                         │
+                         ▼
+                Markdown + SQLite FTS5
 
-```
-DeepSeek Harness (web / headless)  ← plugins and services in the profile process
-├── memory-mcp        @luisarg/memory-mcp   MCP stdio client (spawns the server via its launcher)
-├── memory-auto       @luisarg/memory-auto  session hooks + in-process digest
-├── ctx.llm           dsh-llm service          provider deepseek-official → DeepSeek API
-│        │ store_* via MCP stdio
-│        ▼
-└── memory-vault-server        Python MCP server · 10 tools (spawned via launcher.mjs: uv run, or pip venv fallback)
-         │ SQLite FTS5 + Markdown
-         ▼
-    memory-vault                OKF bundle: templates · type-registry · tag-vocabulary
+Optional per-client layer: skills, plugin registration, session hooks
+DSH-only automation: memory-auto → host LLM → store_* MCP calls
 ```
 
-- **DSH** is the host: it loads the two bundles as Cordis plugins and exposes
-  the vault to the agent as MCP tools.
-- **memory-mcp** mounts `@deepseek-ai/dsh-mcp-client` pointed at the vault
-  server over stdio (JSON-RPC). Tool calls reach the server, which reads and
-  writes the vault.
-- **memory-auto** watches the session event stream and triggers checkpoints
-  (idle, git commit, compaction, session end). The post-session digest runs
-  **in-process**: extraction uses the harness's own LLM service
-  (`ctx.llm.stream`, provider/model configurable, `deepseek-official` by
-  default — the same credentials DSH is configured with), and the resulting
-  OKF entries are written through the vault server's `store_*` tools over
-  stdio. No external CLI and no stored credentials.
-- **memory-vault-server** (`memory-vault-server/`) is a Python MCP server:
-  SQLite (WAL + FTS5) as a derived search index over Markdown OKF files, which
-  remain the source of truth. Profiles are also OKF Markdown with stable IDs.
-  It exposes 13 tools: `get_context`, `search_memory`, `list_tags`, `update_memory_tags`,
+- **Standalone runtime:** `packages/memory-server/bin/memory-vault.mjs` delegates
+  to `server/runtime.mjs`. It accepts the same vault/registry/workspace contract
+  regardless of the client. It requires Node and Python, but no host SDK or LLM.
+- **Initialization:** only new or empty single-vault directories are initialized
+  from the bundled starter. Existing files are never overwritten. Nonempty roots
+  without a regular type registry and symlink roots are rejected. Router mode
+  never initializes a fallback vault or infers permissions.
+- **Launcher:** `launcher.mjs` prepares a locked uv environment or a serialized
+  pip/venv fallback, then starts one Python process. The runtime captures caller
+  workspace identity before Python changes directory. Stdout remains MCP-only.
+- **Python server:** handles reads, writes, bounded context and authorization.
+  Markdown OKF is the source of truth; SQLite WAL/FTS5 is the derived index.
+  It exposes `get_context`, `search_memory`, `list_tags`, `update_memory_tags`,
   `store_decision`, `store_fact`, `store_learning`, `store_convention`,
-  `store_profile`, `store_source`, `export_memories`, `get_profile`, `ping`.
-  Both bundles bootstrap it under the harness home: the server directory is
-  refreshed on every boot (it is code, and a pip `.venv` beside it survives the
-  merge), while the vault starter is copied only into a missing vault.
-- **memory-vault** (`memory-vault/`) is the starter bundle: OKF templates per
-  entry type, `type-registry.yaml` (source of truth for types) and
-  `tag-vocabulary.json` (tag normalization). Runtime data (`projects/`,
-  `raw/`, `logs/`, `memory.db`) is created on first use and excluded from git.
+  `store_profile`, `store_source`, `export_memories`, `get_profile`, and `ping`.
+- **Administration:** `memory-vault admin` runs the existing local CLI outside
+  MCP. Registration, binding and migration are not ordinary model-facing tools.
+- **Client integrations:** PI/OpenCode register the shared runtime and optional
+  skills. OpenCode connections use caller cwd and disable pooling. Codex uses
+  native MCP configuration; its skills plugin is separate and optional.
+- **DSH plugins:** `memory-mcp` bootstraps assets and skills; `memory-auto`
+  observes DSH events and uses `ctx.llm`. Their SDK requirements do not apply to
+  the standalone server. Native DSH plugin compatibility is a separate matrix.
+
+The same runtime and starter are bundled into each distribution for self-contained
+installation. No user memories, indexes, virtual environments or host credentials
+are included. No upgrade automatically migrates an existing vault.
+
+The sections below describe the optional DSH skill/automation integration in
+more detail. The older [DSH stack diagram](diagrams/stack.png?v=2) depicts that
+integration, not a requirement imposed on other clients.
 
 ## Entry surface: tools and skills
 
@@ -59,7 +66,7 @@ The stack has two surfaces, and they are independent of each other:
 
 | Surface | What it is | Who invokes it |
 |---|---|---|
-| **MCP tools** | The server's 10 tools, reached through `memory-mcp` over stdio | The agent, on its own judgement |
+| **MCP tools** | The server's 13 tools, reached through `memory-mcp` over stdio | The agent, on its own judgement |
 | **Skills** | Markdown instruction sets the plugins register on `ctx.skills` | The agent, or the user typing `/name` |
 
 `memory-mcp` contributes `brain` (read the vault) and `checkpoint` (capture the session);
@@ -87,7 +94,7 @@ description and usage guidance, and the same file works copied into a user skill
 that is no longer loadable resolves to `undefined`, which the registry hands back to its caller
 as "no longer available" instead of surfacing a raw filesystem error.
 
-## Session digest pipeline
+## DSH session digest pipeline
 
 ![Session digest pipeline](diagrams/session-digest.png?v=2)
 <sub>[Interactive version](diagrams/session-digest.html)</sub>

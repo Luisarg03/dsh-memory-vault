@@ -1,0 +1,9 @@
+.venv/
+.venv-pip/
+.venv-pip.*
+__pycache__/
+*.pyc
+*.db
+*.db-*
+*.log
+*.jsonl

@@ -14,7 +14,7 @@
 // the active child; if preflight is interrupted no server is started.
 
 import { spawn } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, realpathSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -110,7 +110,7 @@ async function ensurePipEnv(dir, platform = process.platform) {
   return { python: pyBin, reason: null }
 }
 
-export async function startLauncher(dir = DIR) {
+export async function startLauncher(dir = DIR, { script = 'server.py', args = [] } = {}) {
   if (process.env.MEMORY_VAULTS_CONFIG && !process.env.MEMORY_WORKSPACE) {
     process.env.MEMORY_WORKSPACE = process.cwd()
   }
@@ -126,8 +126,10 @@ export async function startLauncher(dir = DIR) {
       return { code: 1 }
     }
   }
-  const { command, args } = resolveRunner(withUv, dir)
-  const result = await runTracked(command, args, { cwd: dir, env: uvEnv(), stdio: 'inherit' })
+  const runner = resolveRunner(withUv, dir)
+  const command = runner.command
+  const commandArgs = [...runner.args.slice(0, -1), script, ...args]
+  const result = await runTracked(command, commandArgs, { cwd: dir, env: uvEnv(), stdio: 'inherit' })
   if (result.error) {
     log(`spawn failed (${command}): ${result.error.message}`)
     return { code: 1 }
@@ -135,9 +137,9 @@ export async function startLauncher(dir = DIR) {
   return result.aborted ? { aborted: true } : { code: result.code ?? 1 }
 }
 
-async function main() {
+export async function main(dir = DIR, options = {}) {
   for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, () => forward(signal))
-  const result = await startLauncher()
+  const result = await startLauncher(dir, options)
   if (result.aborted) {
     process.exitCode = stopSignal === 'SIGINT' ? 130 : 143
     return
@@ -145,4 +147,4 @@ async function main() {
   process.exitCode = result.code ?? 0
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main()
+if (process.argv[1] && existsSync(process.argv[1]) && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) main()

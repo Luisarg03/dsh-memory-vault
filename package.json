@@ -2,7 +2,7 @@
   "name": "dsh-memory-vault",
   "private": true,
   "version": "0.1.0",
-  "description": "Stack de memoria OKF para deepseek-harness: MCP server + plugins memory-mcp / memory-auto",
+  "description": "Client-independent MCP memory server with optional DSH, PI and OpenCode integrations",
   "type": "module",
   "packageManager": "pnpm@10.15.0",
   "engines": {

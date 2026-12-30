@@ -31,6 +31,7 @@ const STARTER_DIRS = ['templates']
 // Which packages exist and what each one gets bundled.
 const DSH_PACKAGES = ['memory-mcp', 'memory-auto']
 const ADAPTER_PACKAGES = ['memory-pi', 'memory-opencode']
+const RUNTIME_PACKAGES = ['memory-server', ...DSH_PACKAGES, ...ADAPTER_PACKAGES]
 
 // Canonical skill sources and the tool-prefix rewrite per adapter. Skills are
 // auto-discovered (every <source>/<skill>/SKILL.md dir) so a new skill cannot be
@@ -135,7 +136,7 @@ try {
       throw new Error(`bundle-assets: memory-vault-server/${file} is not a regular file`)
     }
   }
-  for (const pkg of [...DSH_PACKAGES, ...ADAPTER_PACKAGES]) {
+  for (const pkg of RUNTIME_PACKAGES) {
     const dir = join(ROOT, 'packages', pkg)
     // npm packs from each package directory and does not include the root license.
     cpSync(join(ROOT, 'LICENSE'), join(dir, 'LICENSE'))
@@ -145,9 +146,10 @@ try {
     rmSync(serverTarget, { recursive: true, force: true })
     mkdirSync(serverTarget)
     for (const file of SERVER_FILES) copyFileSync(join(serverSource, file), join(serverTarget, file))
+    copyFileSync(join(serverSource, '.npmignore'), join(serverTarget, '.npmignore'))
   }
 
-  for (const pkg of [...DSH_PACKAGES, ...ADAPTER_PACKAGES]) {
+  for (const pkg of RUNTIME_PACKAGES) {
     const dir = join(ROOT, 'packages', pkg)
 
     // vault starter (no data dirs)

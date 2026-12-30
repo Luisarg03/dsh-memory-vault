@@ -105,8 +105,10 @@ describe('tarball contents', () => {
   })
 
   it('bundles only the server files needed in production', () => {
+    const transient = new Set(['.venv', '.venv-pip', '.venv-pip.lock', '.venv-pip.repair', '.venv-pip.old', '__pycache__'])
     for (const dir of PACKAGES) {
-      expect(readdirSync(join(ROOT, dir, 'server')).sort(), dir).toEqual([...SERVER_FILES].sort())
+      expect(readdirSync(join(ROOT, dir, 'server')).filter(name => !transient.has(name)).sort(), dir).toEqual([...SERVER_FILES, '.npmignore'].sort())
+      expect(readFileSync(join(ROOT, dir, 'server', '.npmignore'), 'utf8')).toBe(readFileSync(join(ROOT, 'memory-vault-server', '.npmignore'), 'utf8'))
     }
   })
 
@@ -273,7 +275,8 @@ describe('published entry points', () => {
       const pkg = readPkg(dir)
       expect(pkg.type, `${dir} must be ESM so the .js output is a module`).toBe('module')
       // types are optional: the adapters ship plain ESM with no build step.
-      const declared = [pkg.main, pkg.exports['.'].default, pkg.exports['.'].types].filter(Boolean)
+      const declared = [pkg.main, pkg.exports?.['.']?.default, pkg.exports?.['.']?.types, ...Object.values(pkg.bin ?? {})].filter(Boolean)
+      expect(declared.length, `${dir} has no entry points`).toBeGreaterThan(0)
       for (const rel of declared) {
         expect(rel, `${dir} declares no path`).toBeTruthy()
         expect(existsSync(join(ROOT, dir, rel)), `${dir}: ${rel} is missing after build`).toBe(true)
@@ -296,6 +299,12 @@ describe('published entry points', () => {
   it('built output is importable and exports the plugin surface', async () => {
     for (const dir of PACKAGES) {
       const pkg = readPkg(dir)
+      if (dir === 'packages/memory-server') {
+        expect(pkg.bin).toEqual({ 'memory-vault': 'bin/memory-vault.mjs' })
+        expect(pkg.dependencies).toBeUndefined()
+        expect(pkg.peerDependencies).toBeUndefined()
+        continue
+      }
       const mod = await import(pathToFileURL(join(ROOT, dir, pkg.exports['.'].default)).href)
       expect(Object.keys(mod).sort(), `${dir} export surface changed`).toEqual(EXPORT_SURFACE[dir])
     }

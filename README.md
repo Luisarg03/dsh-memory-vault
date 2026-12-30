@@ -1,304 +1,242 @@
 # dsh-memory-vault
 
-![DeepSeek Harness](https://img.shields.io/badge/DeepSeek%20Harness-dsh-4D6BFE?logo=deepseek)
-![Cordis 4.0.1](https://img.shields.io/badge/Cordis-4.0.1-6C5CE7)
-![pnpm 10.15.0](https://img.shields.io/badge/pnpm-10.15.0-F69220?logo=pnpm)
-![Node.js ≥22.18](https://img.shields.io/badge/Node.js-%E2%89%A522.18-339933?logo=nodedotjs)
-![TypeScript 7.0](https://img.shields.io/badge/TypeScript-7.0-3178C6?logo=typescript)
-![Python ≥3.11](https://img.shields.io/badge/Python-%E2%89%A53.11-3776AB?logo=python)
-![uv 0.11](https://img.shields.io/badge/uv-0.11-0B0B0F?logo=uv)
-![MCP ≥1.2](https://img.shields.io/badge/MCP-%E2%89%A51.2-7C3AED)
+[![Codex](https://img.shields.io/badge/Codex-MCP-111111)](https://developers.openai.com/codex/)
+[![OpenCode](https://img.shields.io/badge/OpenCode-MCP-333333)](https://opencode.ai/)
+[![DeepSeek Harness](https://img.shields.io/badge/DeepSeek_Harness-MCP-4D6BFE)](https://deepseek-harness.github.io/deepseek-harness/)
+![Node.js >=22.18](https://img.shields.io/badge/Node.js-%E2%89%A522.18-339933?logo=nodedotjs)
+![Python >=3.11](https://img.shields.io/badge/Python-%E2%89%A53.11-3776AB?logo=python)
 ![SQLite FTS5](https://img.shields.io/badge/SQLite-FTS5-003B57?logo=sqlite)
-![Vitest 5.0](https://img.shields.io/badge/Vitest-5.0-6E9F18?logo=vitest)
-![tsdown 0.23](https://img.shields.io/badge/tsdown-0.23-38BDF8)
-![oxlint 1.82](https://img.shields.io/badge/oxlint-1.82-FF6B6B)
 
-Persistent OKF memory for [DeepSeek Harness](https://deepseek-harness.github.io/deepseek-harness/) (DSH):
-a Python MCP server (SQLite FTS5 + Markdown), two Cordis plugins (`memory-mcp`, `memory-auto`)
-that expose it to the agent as **tools and commands**, and a vault starter with templates and a
-type registry.
+**Give your coding assistant a memory that survives the conversation.**
 
-![The memory loop](docs/diagrams/memory-loop.png)
+Keep project decisions, facts, lessons and conventions in a local Markdown vault.
+Your assistant recalls them through MCP instead of starting from scratch each session.
+Markdown is the source of truth; SQLite FTS5 provides the search index.
 
-One lap per session: the agent **recalls** what the vault already knows, **works**, the
-checkpoints **capture** what happened, and the digest **commits** the durable state back — so the
-next lap starts from a richer record. Markdown stays the source of truth; SQLite FTS5 is an index
-derived from it.
+The Python server is independent of the coding client and model provider.
+Use native MCP configuration in **Codex, PI, OpenCode, DSH**, or another compatible
+stdio client. Plugins add convenience; they are not required by the server.
 
-## What an install gives you
+Version **0.7.0** introduces the standalone `@luisarg/memory-server` package and
+unified startup. Existing npm 0.6.0 integrations keep their earlier behavior.
+See [compatibility details](docs/compatibility.md) before upgrading.
 
-| | |
+[Quick start](#quick-start-codex) · [Daily use](#daily-use) ·
+[Other clients](#choose-your-client) · [Configuration](#configuration) ·
+[Troubleshooting](#troubleshooting) · [Development](#development)
+
+## What you can remember
+
+| Type | Example |
 |---|---|
-| **13 MCP tools** | `get_context` · `search_memory` · `list_tags` · `update_memory_tags` · `store_decision` · `store_fact` · `store_learning` · `store_convention` · `store_profile` · `store_source` · `export_memories` · `get_profile` · `ping` |
-| **3 commands** | `/brain` and `/checkpoint` ship with `memory-mcp`; `/checkpoint-auto` ships with `memory-auto` |
-| **Automatic capture** | digests on git commit, compaction, idle and session end — extracted in-process through the harness's own LLM service |
-| **A vault** | OKF bundle with per-type templates, a type registry and a tag vocabulary; runtime data is created on first use |
+| Decision | Why the project chose SQLite instead of a remote database |
+| Fact | A verified runtime requirement or repository constraint |
+| Learning | A debugging finding worth keeping for next time |
+| Convention | Agreed naming, testing, or formatting rules |
+| Profile or source | Project context or an external reference you explicitly save |
 
-## Install
+Memories are organized by **project**. Optional **vaults** separate independent
+scopes, such as personal and work knowledge. Tags describe topics; they do not
+select a vault or grant access.
 
-Use plugin version **0.5.0** for DSH **0.3.0-rc.2 or newer in the 0.3 series**.
-For DSH 0.2, stay on plugin version **0.3.1**. No version exemptions are needed.
+## Quick start: Codex
 
-**Install from npm:**
+### 1. Check requirements
+
+You need Node.js **>=22.18**, Python **>=3.11**, and a client with MCP stdio support.
+The commands below require the Codex CLI (`codex`) on PATH. Desktop users can
+register the same command through their MCP settings instead. Python's `sqlite3`
+module must support FTS5; the standalone SQLite command-line app is not required.
+`uv` is recommended; the launcher falls back to pip/venv when uv is unavailable.
+First Python environment setup may require network.
+
+### 2. Register the standalone runtime
+
+For a **new** Codex memory connection, use the pinned npm package:
 
 ```sh
-# 1. install both plugins (npm, prebuilt — no build approvals, no repo clone)
-dsh plugin --profile web add @luisarg/memory-mcp@0.5.0 @luisarg/memory-auto@0.5.0
-
-# 2. launch — first boot installs the vault server under $DSH_HOME (~/.dsh by
-#    default) and the vault starter at ~/.memories, automatically
-dsh web
-
-# verify
-dsh --profile web --dump-config | grep -A8 memory
+codex mcp add memory-server -- npx --yes @luisarg/memory-server@0.7.0
+codex mcp list
 ```
 
-> The version is pinned because pnpm's default `minimumReleaseAge` (3 days) would otherwise
-> resolve an older release. The bundled Python server is refreshed on every boot; the vault is
-> never overwritten — it copies only what is missing, so your entries survive upgrades.
+No DSH installation is required. The client downloads the standalone package and
+prepares Python dependencies on first start. For work/personal separation, use
+[workspace-bound setup](packages/memory-server/README.md#workspace-bound-vaults)
+instead of a single-vault default. Existing connections should be updated, not duplicated.
 
-> **Upgrading to 0.4.0** does not require a manual reindex. If you need to rebuild the
-> index, [back up and test a copy first](docs/central-zone.md#reindexado-con-copia-verificable).
-> Profiles are stored as OKF Markdown too. Materialize legacy SQLite-only profiles on a verified copy before migration; rebuild reports ambiguous entries instead of merging them.
+### Alternative: run from a checkout
 
-> **Upgrading from 0.1.5**: the default vault moved from `$DSH_HOME/memory-vault` to
-> `~/.memories` (the central zone in [`docs/central-zone.md`](docs/central-zone.md)). Entries
-> written by 0.1.5 therefore stay in the old directory until you move them
-> (`rsync -a --ignore-existing ~/.dsh/memory-vault/projects/ ~/.memories/projects/`) or point
-> `DSH_MEMORY_PATH` back at it.
-
-**Install from a local checkout** (including before npm publication):
+From this checkout, no DSH installation or development dependencies are needed:
 
 ```sh
-pnpm install --ignore-scripts
-pnpm build
-mkdir -p dist/releases
-pnpm -C packages/memory-mcp pack --pack-destination "$PWD/dist/releases"
-pnpm -C packages/memory-auto pack --pack-destination "$PWD/dist/releases"
-dsh plugin --profile web add "$PWD/dist/releases/luisarg-memory-mcp-0.5.0.tgz" "$PWD/dist/releases/luisarg-memory-auto-0.5.0.tgz"
+node scripts/bundle-assets.mjs
+node packages/memory-server/bin/memory-vault.mjs --help
 ```
 
-Keep the local tarballs for subsequent package operations. Installing the repo root
-from GitHub is **not** supported (the root has no `dsh.bundle`) — use npm or the tarballs.
+For a **new** memory connection, from the repository root:
 
-Releases are published by CI: pushing a `v<version>` tag builds, tests, validates the tarballs
-and publishes all four packages to npm with a
-[provenance attestation](https://docs.npmjs.com/generated-provenance-statements), authenticated
-by GitHub OIDC without a publish token. What runs before an artifact ships is in
-[`docs/releasing.md`](docs/releasing.md).
+```sh
+codex mcp add memory-server -- node "$PWD/packages/memory-server/bin/memory-vault.mjs"
+codex mcp list
+```
 
-## Components
+Start or reconnect Codex, then ask:
 
-| Component | What it does | Bundle |
+> Use the memory server's ping tool.
+
+The single-vault default is `~/.memories`. Startup initializes a new or empty
+vault; existing memories are never overwritten. For another vault, add
+`serve --vault /absolute/vault` after the executable in the registration command.
+
+**Already using memory?** Do not add another server or replace configuration
+blindly. Preserve your registry and bindings, update the command deliberately,
+and reconnect. Use `codex mcp get memory-server --json` to inspect an existing
+native entry locally; do not paste credentials into chat. For work/personal separation, use
+[workspace-bound setup](packages/memory-server/README.md#workspace-bound-vaults)
+instead of the single-vault quick start.
+
+## Choose your client
+
+| Client | Basic memory access | Optional integration |
 |---|---|---|
-| `memory-mcp` | MCP stdio client: spawns the vault server, exposes its tools and the `brain` / `checkpoint` skills | `@luisarg/memory-mcp` |
-| `memory-auto` | Session hooks + in-process digest, and the `checkpoint-auto` skill | `@luisarg/memory-auto` |
-| `memory-pi` | PI adapter: registers the `memory-server` MCP entry + skills (`pi install npm:@luisarg/memory-pi`) | `@luisarg/memory-pi` |
-| `memory-opencode` | OpenCode V2 adapter: registers the MCP entry + skills (`opencode plugin add`) | `@luisarg/memory-opencode` |
-| `memory-vault-server/` | Python MCP server: SQLite FTS5 + Markdown OKF | — |
-| `memory-vault/` | Vault starter: templates + type registry + tag vocabulary | — |
-| `scripts/digest_session.py` | Optional standalone digest CLI (not used by the plugins) | — |
+| Codex | Native MCP configuration using the standalone runtime | Native skills installed separately |
+| OpenCode V2 | Native local MCP configuration | `@luisarg/memory-opencode`: server and skills registration |
+| PI | Native MCP configuration | `@luisarg/memory-pi`: server and skills registration |
+| DeepSeek Harness | Native stdio MCP client | `@luisarg/memory-mcp`: bootstrap and skills; `memory-auto`: automatic capture |
 
-![Stack architecture](docs/diagrams/stack.png?v=2)
+See the [runtime guide](packages/memory-server/README.md) for the common executable
+and [client routing settings](docs/multi-vault.md#connect-clients) for workspace connections.
 
-## Use it
+The adapters in this checkout use the same runtime, including pip fallback and
+first-vault setup. Existing manual definitions take precedence; installing an
+adapter does not replace them.
 
-### Ask in the chat
+### Optional native integrations
 
-The agent reaches the vault through MCP tools (`mcp__memory__*` — the server is named `memory`);
-you do not call them yourself:
+These install client integrations, not a different memory server:
 
-| You say | Tool the agent uses |
+```sh
+opencode plugin add @luisarg/memory-opencode@0.7.0
+pi install npm:@luisarg/memory-pi@0.7.0
+dsh plugin --profile web add @luisarg/memory-mcp@0.7.0 @luisarg/memory-auto@0.7.0
+```
+
+- Version 0.7.0 PI/OpenCode adapters share first-vault setup and uv/pip fallback.
+  Older 0.6.0 adapters require uv and an initialized vault.
+- The OpenCode adapter targets **V2**; do not assume V1 plugin compatibility.
+- Published DSH plugins declare the compatible **0.3.0-rc.2 / 0.3 range**.
+  They reject DSH 0.4.0-rc.2. That restriction does not belong to the Python server.
+  Native DSH 0.4 plugin support remains unverified.
+- Automatic capture is a DSH plugin feature, not something MCP installs in other clients.
+
+## Daily use
+
+Tell your assistant what to recall or save. Tool prefixes vary between clients;
+you do not need to type the tool names yourself.
+
+> For project demo, remember this convention: use pnpm for dependencies.
+
+> Recall the context saved for project demo.
+
+> Search memory for the deployment decision in project demo.
+
+In workspace-bound mode, the connection identifies the project. In single-vault
+mode, provide the project explicitly when recalling or saving.
+The server exposes **13 tools**, including `get_context`, `search_memory`, `store_*`,
+profiles, sources, exports and tag maintenance.
+
+### Skills are optional
+
+| Skill | Purpose |
 |---|---|
-| "search your memory for `<topic>`" | `search_memory` |
-| "remember this: `<fact/decision>`" | `store_decision` / `store_fact` / … |
-| "export everything you know about `<project>`" | `export_memories` |
-| "summarize my profile" | `get_profile` |
+| `brain` | Recall compact project context |
+| `checkpoint` | Save selected reusable findings from the conversation |
+| `checkpoint-auto` | Explain DSH automatic capture; it does not activate automation |
 
-### Bundled skills
+Adapters or a native skills plugin can provide these instructions. Slash-command
+availability depends on the client. Codex can call MCP tools without installing skills.
 
-Both plugins also ship the commands that drive those tools, so a fresh install gets them without
-copying anything into a skill directory:
+**Successful memory writes complete a checkpoint.** A Git commit is separate
+and requires an explicit request. Do not repeat successful checkpoints just
+because a connection needs refreshing.
 
-| Command | Ships with | What it does |
-|---|---|---|
-| `/brain` | `memory-mcp` | Reads the vault: topic search, recall by project, profile, full export |
-| `/checkpoint` | `memory-mcp` | Captures the session as `decision`/`fact`/`learning`/`convention` entries; Git commit only on explicit request |
-| `/checkpoint-auto` | `memory-auto` | Explains and steers the automatic capture: triggers, the `[memory-checkpoint]` marker, the knobs |
+### Optional DSH automatic capture
 
-They register at DSH's **bundled** rank, the weakest in the local discovery table, so a skill of
-the same name in `~/.agents/skills`, `~/.dsh/skills` or a project's `.agents/skills` still wins —
-these are defaults, not a takeover. To override one, copy its `SKILL.md` out of
-`packages/*/skills/` into your skill root and edit it: the file is the single source of its own
-name, description and usage guidance, so it works in both places.
+`memory-auto` observes DSH session events. A detected commit command or compaction
+queues a checkpoint prompt; eligible idle/session-end paths can extract and save
+entries directly using DSH's configured LLM service. This consumes additional
+model calls and tokens. Set `enabled: false` in its plugin configuration to disable it.
 
-### Automatic capture
-
-`memory-auto` triggers digests on git commits, compactions, idle sessions and session end. Digests log as
-`[memory-auto] …` lines in the harness console, and the entries land under
-`<vault>/projects/<project>/<type>/` (Markdown) plus the SQLite FTS5 index. The extraction runs
-**in-process** through `ctx.llm` — the credentials DSH is already configured with — so there is no
-external CLI and no stored key. Set `enabled: false` in the plugin config to turn it off.
+It is not required by the server. See
+[automatic capture](packages/memory-auto/skills/checkpoint-auto/SKILL.md).
 
 ## Configuration
 
-**Optional multi-vault routing and fast recall:** `get_context` retrieves bounded
-project context in one call. Bind workspaces to authorized vaults with the local
-administration CLI; enable with `MEMORY_VAULTS_CONFIG` and `MEMORY_WORKSPACE`.
-Explicit cross-project searches remain supported inside the authorized scope.
-Nothing migrates automatically; see [multi-vault setup and migration](docs/multi-vault.md).
+| Setting | Meaning |
+|---|---|
+| `--vault PATH` / `MEMORY_PATH` | One vault; default `~/.memories` |
+| `--registry PATH` / `MEMORY_VAULTS_CONFIG` | Enable explicit workspace-to-vault routing |
+| `--workspace PATH` / `MEMORY_WORKSPACE` | Actual workspace; router default is caller cwd |
+| `DSH_MEMORY_PATH` / `DSH_MEMORY_SERVER_DIR` | Legacy DSH plugin paths, not standalone requirements |
 
-DSH does **not** chdir: the launch directory is irrelevant and paths are absolute. They resolve
-in this order:
+Flags override the corresponding environment setting. Router configuration takes
+precedence over `MEMORY_PATH`; an explicit `--vault` combined with router mode is
+rejected. To deliberately switch to single-vault mode, remove the registry
+argument/environment from that connection first. Errors never trigger a fallback.
 
-1. Env vars (override everything): `DSH_MEMORY_PATH`, `DSH_MEMORY_SERVER_DIR`.
-2. Defaults: the vault at `~/.memories` (the OS home — `DSH_HOME` does not move it) and
-   the server at `$DSH_HOME/memory-vault-server` (`~/.dsh` when `$DSH_HOME` is unset).
-3. Profile patch (`cordis.patch.yml`) or `--patch` overlay with explicit values.
+Router mode never silently falls back to a single vault. Unknown workspaces return
+`setup_required`; permissions remain fixed until reconnection.
+Routing is an MCP access boundary, **not an OS filesystem sandbox**.
 
-| Env var | Used for | Default |
-|---|---|---|
-| `DSH_MEMORY_PATH` | vault directory (the server receives it as `MEMORY_PATH`) | `~/.memories` |
-| `DSH_MEMORY_SERVER_DIR` | directory with `server.py` | `$DSH_HOME/memory-vault-server` |
+Use `memory-vault admin` for explicit setup; management is not exposed as MCP tools.
+See [routing and migration](docs/multi-vault.md). Upgrades do not migrate or split
+vaults automatically. Back up and test copies before changing storage or rebuilding indexes.
 
-Plugin-level config (patch layer): `provider` (`deepseek-official`), `model`
-(`deepseek-v4-flash`), `maxTokens`, `minTranscriptChars`, `enabled`.
+## Troubleshooting
 
-The vault starter is an OKF bundle: `templates/` (one per entry type), `type-registry.yaml`
-(source of truth for types) and `tag-vocabulary.json` (tag normalization). Runtime data
-(`projects/`, `raw/`, `logs/`, `memory.db`) is created by the server on first use and excluded
-from git.
+| Symptom | Check |
+|---|---|
+| `setup_required`, but the binding exists | Reconnect. A new chat can reuse an old server process. |
+| Existing chats still use old code | Finish active work, reconnect or fully restart, then resume chats. |
+| Initialization refuses a directory | It has files but no regular `type-registry.yaml`. Inspect it or choose a new directory; do not overwrite it. |
+| Python preparation fails | Check Python/venv, uv if installed, network and writable runtime/cache directories. |
+| DSH rejects a plugin | Check native plugin compatibility, not just MCP protocol support. |
+| Skills or tool names differ | Check client integration and user-level overrides. MCP does not install skills. |
 
-**Runtime for the server**: `uv` on PATH is recommended but not required. The bundled
-`launcher.mjs` first runs `uv sync --locked --directory <dir>`; when uv is absent or that
-preflight fails, it falls back to a serialized pip-managed venv at `.venv-pip`
-(`python3 -m venv` + `pip install -r requirements.txt`; the first boot needs network). The
-pip environment is separate from uv's `.venv`, and concurrent starts share an OS-level lock so
-only one bootstraps it. The first pip or uv environment bootstrap may need network; the
-helper bounds pip and venv commands at 300s and 120s by default. The Windows `msvcrt` lock
-path is implemented but not covered by the CI tests. Once the server process starts, a
-failure is reported as-is — the launcher never starts a second server on the same stdio
-stream. Both packages are self-contained: they ship the Python server and the vault starter.
-
-## Operations
-
-```sh
-# composed config shows both bundles with the resolved paths
-dsh --profile web --dump-config | grep -A8 memory
-
-# what the vault holds (default vault: ~/.memories)
-ls ~/.memories/projects/               # per-project OKF entries
-grep -i "digest" ~/.memories/log.md    # digest markers
-
-# talk to the vault MCP server directly (standalone smoke test)
-printf '%s\n' \
-  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"cli","version":"0"}}}' \
-  '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
-  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ping","arguments":{}}}' \
-  | MEMORY_PATH=$HOME/.memories uv run --locked --directory memory-vault-server python server.py
-
-# a second harness instance on another port (testing without touching your main session)
-pnpm dsh web --port 3090
-```
-
-### Troubleshooting pnpm
-
-- `unable to open database file` → the pnpm store is not writable (sandboxed environment). Use
-  `--store-dir ./.pnpm-store` on every `pnpm install` and on
-  `dsh plugin --profile X --store-dir ./.pnpm-store add ...`.
-- `dsh: pnpm failed` when installing from GitHub → only applies to packages with a `prepare`
-  script; copy the printed key into the profile's `pnpm-workspace.yaml` (allowBuilds). The
-  subpackages of this monorepo cannot be installed with `github:...` at all — use npm or a
-  tarball.
-
-## Other MCP clients: opencode and PI
-
-The vault is a plain stdio MCP server, so any MCP client can use the same server and the same
-vault (see [`docs/central-zone.md`](docs/central-zone.md) for the shared-vault layout). Instead of
-hand-writing the client config, install the adapter package for your client — it registers the
-`memory-server` MCP entry and the skills itself:
-
-```sh
-opencode plugin add @luisarg/memory-opencode   # OpenCode V2: MCP `memory-server` + skills
-pi install npm:@luisarg/memory-pi              # PI: mcp.json entry (via extension) + skills
-```
-
-The OpenCode adapter targets **OpenCode V2** (verified with 2.6.6). If you already installed
-it in V2, run `opencode plugin update @luisarg/memory-opencode`. On OpenCode V1, pin the
-adapter to `@luisarg/memory-opencode@0.4.0`. Automatic capture is a DSH feature;
-use the bundled `checkpoint` skill for manual capture in OpenCode.
-
-Both adapters read the canonical server spec bundled at `<pkg>/server/mcp-servers.json` — one
-flat `memory-server` entry — and translate it to their client's dialect: OpenCode needs the
-`environment` key and a shell-free argv array, PI takes `command` + `args` + `env`. Tool names
-follow each client's convention (`memory-server_*` in OpenCode, `mcp__memory-server__*` in PI).
-`uv` must be on PATH for the adapters (same as the manual config below).
-
-An existing config wins in both clients: OpenCode keeps a `memory-server` you declared yourself,
-and a homonymous server in PI's `mcp.json` takes precedence over the extension-registered one.
-For a custom vault, declare your own entry with `MEMORY_PATH` — the shared default is
-`~/.memories`.
-
-For manual OpenCode V2 setup, put this in `opencode.json(c)`. Keep `codemode: false`
-if you want the bundled skills to use your `memory-server` entry:
-
-```jsonc
-{
-  "mcp": {
-    "servers": {
-      "memory-server": {
-        "type": "local",
-        "command": ["uv", "run", "--directory", "/absolute/path/to/memory-vault-server", "python", "server.py"],
-        "environment": { "MEMORY_PATH": "/absolute/path/to/.memories" },
-        "codemode": false
-      }
-    }
-  }
-}
-```
-
-MCP does not transfer the `SKILL.md` files. Without an adapter, copy them into a directory
-the client reads and change the DSH tool prefix `mcp__memory__` to `memory-server_` for
-OpenCode or `mcp__memory-server__` for PI.
-
-The optional `scripts/digest_session.py` also uses OpenCode V2. It sends a stateless
-request through OpenCode's experimental text generation API, using the repository's
-default model or a `--model provider/model[#variant]` override. The selected model and
-provider must be available in the OpenCode server's base configuration; the generation
-endpoint does not load provider definitions from the project.
+A recall failure after upgrade does not prove memories were lost. Inspect
+configuration and connection identity before repeating a successful checkpoint.
 
 ## Development
 
 ```sh
-pnpm install
-pnpm -r build
+pnpm install --ignore-scripts
+pnpm build
+pnpm lint
+pnpm -r test
 
-# run the harness against the checkout, with an overlay (paths relative to the repo cwd)
-dsh web --patch ./examples/dev-memory.cordis.yml
+# Real Codex MCP calls; temporary data, no model calls
+node scripts/smoke-codex.mjs
 ```
 
-```
-packages/memory-mcp/          # cordis bundle: MCP stdio client (+ brain, checkpoint skills)
-packages/memory-auto/         # cordis bundle: automatic session digest (+ checkpoint-auto skill)
-packages/memory-pi/           # PI adapter package (extension + skills + bundled server)
-packages/memory-opencode/     # opencode adapter package (plugin + skills + bundled server)
-memory-vault-server/          # Python MCP server (SQLite + Markdown OKF)
-memory-vault/                 # vault starter (templates + type registry)
-scripts/digest_session.py     # optional standalone digest CLI (not used by the plugins)
-examples/dev-memory.cordis.yml       # memory-mcp
-examples/dev-memory-auto.cordis.yml  # memory-mcp + memory-auto
+The build bundles the same Python runtime and starter into the standalone package
+and optional integrations. No vault data or virtual environments ship.
+To package the standalone runtime locally:
+
+```sh
+mkdir -p dist/releases
+pnpm -C packages/memory-server pack --pack-destination "$PWD/dist/releases"
 ```
 
-`pnpm -r build` runs each package's build; `pnpm bundle` copies the server, the vault starter and
-the skills (with the tool prefix rewritten per adapter) into the packages, so a release tarball is
-self-contained. CI runs lint, build and the test suites on every push
-(`pnpm lint && pnpm -r build && pnpm -r test`).
+Releases must bump all packages consistently; do not overwrite published artifacts.
+New npm packages need first-publication/trusted-publisher setup before CI can
+publish them. See [release checks](docs/releasing.md).
 
-## Docs
+## More documentation
 
-- [`docs/`](docs/README.md) — architecture, diagrams, the central zone, releasing
-- [Releasing & version tags](docs/releasing.md) — which commit each `v*` tag maps to
-- [Your first plugin](https://deepseek-harness.github.io/deepseek-harness/en/develop/basic/)
-- [Build a tool](https://deepseek-harness.github.io/deepseek-harness/en/develop/basic/tool)
-- [Plugin configuration](https://deepseek-harness.github.io/deepseek-harness/en/develop/basic/config)
-- [Package and install](https://deepseek-harness.github.io/deepseek-harness/en/develop/basic/publish)
+- [Standalone runtime and Codex setup](packages/memory-server/README.md)
+- [Architecture and optional automation](docs/architecture.md)
+- [Compatibility and validation evidence](docs/compatibility.md)
+- [Workspace bindings and migration](docs/multi-vault.md)
+- [Backup and safe index rebuilding](docs/central-zone.md#reindexado-con-copia-verificable)
+- [Retrieval measurements](docs/perf-retrieval.md)
+- [Documentation index](docs/README.md)

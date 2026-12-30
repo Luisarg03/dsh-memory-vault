@@ -1,5 +1,29 @@
 # Releasing & version tags
 
+## Release 0.7.0
+
+Version 0.7.0 adds a fifth package, `@luisarg/memory-server`, to the
+lockstep version, tarball validation and publish loops. It has no host SDK
+dependency and ships `memory-vault` as a CLI rather than a plugin export.
+
+All five packages are versioned together. The modified integrations do not
+overwrite 0.6.0 artifacts. PI/OpenCode share the standalone startup, including
+safe first-vault initialization and the uv/pip fallback. Codex has native MCP
+discovery, store/recall and bound/unbound workspace smoke coverage.
+
+Native DSH plugin SDK constraints remain unchanged; this release does not claim
+native DSH 0.4 plugin compatibility. Automatic capture remains DSH-specific.
+
+A new package must be created through npm's authenticated first-publication
+process and its Trusted Publisher configured. OIDC cannot create a nonexistent
+package. A non-latest bootstrap prerelease can establish the package before CI
+publishes the stable release with provenance. Do not assume adding a name to
+the workflow completes that setup.
+
+Run `node scripts/smoke-codex.mjs` with an installed compatible Codex CLI in
+addition to CI checks. It verifies native MCP execution against synthetic data,
+without requiring account credentials or making model calls.
+
 How versions of this stack map to commits, and how to tag a new release.
 
 ## Release 0.6.0
@@ -35,7 +59,7 @@ git tag -a v0.1.3 <publish-commit> -F notes.md
 git push origin v0.1.3
 ```
 
-There is no tag per package: `@luisarg/memory-mcp` and `@luisarg/memory-auto`
+There is no tag per package: `@luisarg/memory-server`, `@luisarg/memory-mcp` and `@luisarg/memory-auto`
 (the DSH plugins), `@luisarg/memory-pi` and `@luisarg/memory-opencode` (the host
 adapters) are versioned in lockstep and published together, so a single tag
 identifies all artifacts of that release. If the packages ever diverge, switch to
@@ -62,11 +86,11 @@ landed after the publish commit (see the 0.1.1 note below).
 
 Releases are published by CI, not from a laptop. Pushing an annotated tag
 `v<version>` to `main` triggers `.github/workflows/publish.yml`, which builds,
-tests, validates the tarballs and publishes all four packages to npm with a
+tests, validates the tarballs and publishes all five packages to npm with a
 provenance attestation.
 
 ```sh
-# 1. bump every package.json in lockstep (all four packages)
+# 1. bump every package.json in lockstep (all five packages)
 pnpm release:bump 0.1.7
 pnpm build && pnpm test && pnpm release:check
 
@@ -98,7 +122,7 @@ versions actually reached npm.
 
 ### npm Trusted Publisher setup
 
-All four packages already exist on npm. Before pushing a release tag, verify
+Before pushing a release tag, register any new package and verify
 the Trusted Publisher entry per package on npmjs.com → Settings. The `v0.3.1`
 workflow published the DSH plugins but failed at `@luisarg/memory-pi`, leaving
 both adapters on `0.3.0`.

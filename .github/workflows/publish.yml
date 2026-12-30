@@ -5,8 +5,8 @@
 # (this repo + this workflow file + the `release` environment), then attaches a
 # provenance attestation automatically for public packages.
 #
-# One-time setup on npmjs.com, for EACH published package: @luisarg/memory-mcp,
-# @luisarg/memory-auto (the DSH plugins), @luisarg/memory-pi and
+# One-time setup on npmjs.com, for EACH package: @luisarg/memory-server,
+# @luisarg/memory-mcp, @luisarg/memory-auto (DSH), @luisarg/memory-pi and
 # @luisarg/memory-opencode (the host adapters) — Settings -> Trusted Publisher ->
 # GitHub Actions with repository Luisarg03/dsh-memory-vault, workflow
 # `publish.yml`, environment `release`, allowed action `npm publish`.
@@ -151,7 +151,7 @@ jobs:
         run: |
           tarballs="$PWD/dist-tarballs"
           mkdir -p "$tarballs"
-          for dir in packages/memory-mcp packages/memory-auto packages/memory-pi packages/memory-opencode; do
+          for dir in packages/memory-server packages/memory-mcp packages/memory-auto packages/memory-pi packages/memory-opencode; do
             (cd "$dir" && npm pack --ignore-scripts --pack-destination "$tarballs")
           done
           test "$(ls "$tarballs"/*.tgz | wc -l)" -eq 4
@@ -185,7 +185,7 @@ jobs:
           echo "ACTIONS_ID_TOKEN_REQUEST_URL set: ${ACTIONS_ID_TOKEN_REQUEST_URL:+yes}"
           echo "ACTIONS_ID_TOKEN_REQUEST_TOKEN set: ${ACTIONS_ID_TOKEN_REQUEST_TOKEN:+yes}"
           echo "NODE_AUTH_TOKEN set: ${NODE_AUTH_TOKEN:+yes}"
-          for dir in packages/memory-mcp packages/memory-auto packages/memory-pi packages/memory-opencode; do
+          for dir in packages/memory-server packages/memory-mcp packages/memory-auto packages/memory-pi packages/memory-opencode; do
             name="$(node -p "require('./$dir/package.json').name")"
             version="$(node -p "require('./$dir/package.json').version")"
 
@@ -218,7 +218,7 @@ jobs:
           expected="$(git rev-list -n1 "$TAG")"
           attempts=20
           delay=15
-          for dir in packages/memory-mcp packages/memory-auto packages/memory-pi packages/memory-opencode; do
+          for dir in packages/memory-server packages/memory-mcp packages/memory-auto packages/memory-pi packages/memory-opencode; do
             name="$(node -p "require('./$dir/package.json').name")"
             version="$(node -p "require('./$dir/package.json').version")"
             head=""
@@ -260,5 +260,5 @@ jobs:
           fi
           gh release create "$TAG" \
             --title "$TAG" \
-            --notes "Published \`@luisarg/memory-mcp\`, \`@luisarg/memory-auto\`, \`@luisarg/memory-pi\` and \`@luisarg/memory-opencode\` to npm with provenance. Versions and commit mapping: docs/releasing.md." \
+            --notes "Published \`@luisarg/memory-server\`, \`@luisarg/memory-mcp\`, \`@luisarg/memory-auto\`, \`@luisarg/memory-pi\` and \`@luisarg/memory-opencode\` to npm with provenance. Versions and commit mapping: docs/releasing.md." \
             --verify-tag
