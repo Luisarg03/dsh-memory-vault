@@ -25,7 +25,7 @@ There is no global content database; every vault owns its Markdown, vocabulary
 and SQLite index. Profiles use `projects/<project>/profiles/profile.md`, including
 their stable ID, creation and update dates.
 
-Version 0.7.0 provides the host-independent `memory-vault` executable in
+Version 0.7.1 provides the host-independent `memory-vault` executable in
 `packages/memory-server/bin/memory-vault.mjs`. After bundling, Codex can run it
 directly with `serve --registry /absolute/vaults.json`. The PI/OpenCode adapters
 use the same `server/runtime.mjs` entry point; published 0.6.0 adapters still use

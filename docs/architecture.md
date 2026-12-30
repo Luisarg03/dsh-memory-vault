@@ -1,7 +1,7 @@
 # Architecture
 
 The memory server is independent of the coding client and model provider.
-`@luisarg/memory-server` is the standalone distribution introduced in 0.7.0.
+`@luisarg/memory-server` is the standalone distribution introduced in 0.7.1.
 DSH, PI and OpenCode packages are optional integrations, not core dependencies.
 
 ## Component overview

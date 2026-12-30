@@ -17,7 +17,7 @@ The Python server is independent of the coding client and model provider.
 Use native MCP configuration in **Codex, PI, OpenCode, DSH**, or another compatible
 stdio client. Plugins add convenience; they are not required by the server.
 
-Version **0.7.0** introduces the standalone `@luisarg/memory-server` package and
+Version **0.7.1** introduces the standalone `@luisarg/memory-server` package and
 unified startup. Existing npm 0.6.0 integrations keep their earlier behavior.
 See [compatibility details](docs/compatibility.md) before upgrading.
 
@@ -55,7 +55,7 @@ First Python environment setup may require network.
 For a **new** Codex memory connection, use the pinned npm package:
 
 ```sh
-codex mcp add memory-server -- npx --yes @luisarg/memory-server@0.7.0
+codex mcp add memory-server -- npx --yes @luisarg/memory-server@0.7.1
 codex mcp list
 ```
 
@@ -116,12 +116,12 @@ adapter does not replace them.
 These install client integrations, not a different memory server:
 
 ```sh
-opencode plugin add @luisarg/memory-opencode@0.7.0
-pi install npm:@luisarg/memory-pi@0.7.0
-dsh plugin --profile web add @luisarg/memory-mcp@0.7.0 @luisarg/memory-auto@0.7.0
+opencode plugin add @luisarg/memory-opencode@0.7.1
+pi install npm:@luisarg/memory-pi@0.7.1
+dsh plugin --profile web add @luisarg/memory-mcp@0.7.1 @luisarg/memory-auto@0.7.1
 ```
 
-- Version 0.7.0 PI/OpenCode adapters share first-vault setup and uv/pip fallback.
+- Version 0.7.1 PI/OpenCode adapters share first-vault setup and uv/pip fallback.
   Older 0.6.0 adapters require uv and an initialized vault.
 - The OpenCode adapter targets **V2**; do not assume V1 plugin compatibility.
 - Published DSH plugins declare the compatible **0.3.0-rc.2 / 0.3 range**.

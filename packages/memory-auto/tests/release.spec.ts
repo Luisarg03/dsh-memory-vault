@@ -1,7 +1,7 @@
 // Tests for the release guardrails. If these break, the publish workflow is
 // lying about what it verified — so they run in CI on every push.
 import { execFileSync } from 'node:child_process'
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -371,6 +371,24 @@ describe('annotated tag detection', () => {
 })
 
 describe('workflow wiring', () => {
+  it('packs every release package without a fixed artifact count', () => {
+    const text = readFileSync(join(ROOT, '.github/workflows/publish.yml'), 'utf8')
+    const script = text.match(/      - name: Pack\n        run: \|\n([\s\S]*?)\n      # The tarball/)?.[1]
+    expect(script).toBeDefined()
+    const directory = mkdtempSync(join(tmpdir(), 'memory-release-pack-'))
+    try {
+      mkdirSync(join(directory, 'scripts'))
+      copyFileSync(join(ROOT, 'scripts/release-lib.mjs'), join(directory, 'scripts/release-lib.mjs'))
+      for (const packageDirectory of PACKAGES) mkdirSync(join(directory, packageDirectory), { recursive: true })
+      execFileSync('bash', ['-e', '-c', `npm() { touch "$4/$(basename "$PWD").tgz"; }\n${script}`], { cwd: directory })
+      expect(readdirSync(join(directory, 'dist-tarballs')).sort()).toEqual(
+        PACKAGES.map(packageDirectory => `${packageDirectory.split('/').at(-1)}.tgz`).sort(),
+      )
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
   it('publishes on version tags from a pinned workflow', () => {
     const publish = join(ROOT, '.github', 'workflows', 'publish.yml')
     expect(existsSync(publish)).toBe(true)
