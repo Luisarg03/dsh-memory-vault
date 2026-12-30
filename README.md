@@ -22,8 +22,33 @@ unified startup. Existing npm 0.6.0 integrations keep their earlier behavior.
 See [compatibility details](docs/compatibility.md) before upgrading.
 
 [Quick start](#quick-start-codex) · [Daily use](#daily-use) ·
+[Packages](#which-package-do-i-need) ·
 [Other clients](#choose-your-client) · [Configuration](#configuration) ·
 [Troubleshooting](#troubleshooting) · [Development](#development)
+
+## Which package do I need?
+
+**For manual recall and explicit checkpoints, use `@luisarg/memory-server`
+through your client's native MCP configuration. You do not need all five packages.**
+
+| Package | What it adds | When to choose it |
+|---|---|---|
+| `@luisarg/memory-server` | Standalone MCP server: 13 memory tools, Markdown storage, SQLite search and workspace routing | Default choice for Codex, PI, OpenCode, DSH or another compatible stdio client |
+| `@luisarg/memory-mcp` | DSH bootstrap, MCP connection and `brain` / `checkpoint` skills | Optional convenience for the declared DSH `0.3` plugin range, not required for native MCP |
+| `@luisarg/memory-auto` | DSH event hooks and LLM-based automatic capture | Optional automation on a compatible DSH host; can make additional model calls and save memories automatically |
+| `@luisarg/memory-pi` | PI server and skill registration | Optional alternative to configuring PI's native MCP connection yourself |
+| `@luisarg/memory-opencode` | OpenCode V2 server and skill registration | Optional alternative to configuring OpenCode V2's native MCP connection yourself |
+
+These are different roles, not older editions of the server or separate memory
+databases. Installing the server alone does **not** enable automatic capture or
+install skills. Skills can be installed separately; registering a
+`checkpoint-auto` skill does not activate the DSH automation plugin.
+
+DSH `0.4` can use the standalone server through its native MCP client without
+the two DSH `0.3` plugins. Its Web MCP connection is global to the process:
+changing projects in the UI does not automatically rebind memory.
+See the [package selection and migration guide](docs/packages.md) for setup,
+workspace precautions and the difference between optional and deprecated.
 
 ## What you can remember
 
@@ -118,7 +143,20 @@ These install client integrations, not a different memory server:
 ```sh
 opencode plugin add @luisarg/memory-opencode@0.7.1
 pi install npm:@luisarg/memory-pi@0.7.1
-dsh plugin --profile web add @luisarg/memory-mcp@0.7.1 @luisarg/memory-auto@0.7.1
+```
+
+For DSH in the declared `^0.3.0-rc.2` range, install the manual integration:
+
+```sh
+dsh plugin --profile web add @luisarg/memory-mcp@0.7.1
+```
+
+Only if you want automatic capture, add `memory-auto` separately. It is enabled
+by default when activated and can make additional model calls and save memories
+without an explicit checkpoint:
+
+```sh
+dsh plugin --profile web add @luisarg/memory-auto@0.7.1
 ```
 
 - Version 0.7.1 PI/OpenCode adapters share first-vault setup and uv/pip fallback.
@@ -233,6 +271,7 @@ publish them. See [release checks](docs/releasing.md).
 
 ## More documentation
 
+- [Package selection, server-only setup and migration](docs/packages.md)
 - [Standalone runtime and Codex setup](packages/memory-server/README.md)
 - [Architecture and optional automation](docs/architecture.md)
 - [Compatibility and validation evidence](docs/compatibility.md)
