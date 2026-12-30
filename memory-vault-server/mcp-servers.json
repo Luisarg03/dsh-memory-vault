@@ -1,9 +1,9 @@
 {
   "memory-server": {
-    "command": "uv",
-    "args": ["run", "--directory", "${SERVER_DIR}", "python", "server.py"],
+    "command": "${NODE_BINARY}",
+    "args": ["${SERVER_DIR}/runtime.mjs"],
     "env": {
-      "MEMORY_PATH": "${HOME}/.memories",
+      "MEMORY_PATH": "${MEMORY_PATH}",
       "MEMORY_VAULTS_CONFIG": "${MEMORY_VAULTS_CONFIG}",
       "MEMORY_WORKSPACE": "${MEMORY_WORKSPACE}"
     }

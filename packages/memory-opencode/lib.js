@@ -4,6 +4,7 @@
 // argv array (spawned without a shell — no ~ expansion, so everything here is
 // resolved to absolute paths) and whose env block is called `environment`.
 import { readFileSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { join } from 'node:path'
 
 /** The server name every client sees; matches the manual configs users already have. */
@@ -36,9 +37,11 @@ export function resolveVars(value, vars) {
 
 /** Resolves a spec entry to opencode's local-server shape. */
 export function buildMcpEntry(entry, { serverDir, env = process.env }) {
-  const vars = { SERVER_DIR: serverDir, ...env }
+  const vars = { ...env, MEMORY_PATH: env.MEMORY_PATH || join(homedir(), '.memories'), SERVER_DIR: serverDir, NODE_BINARY: process.execPath }
   return {
     type: 'local',
+    cwd: '.',
+    pool: false,
     command: [resolveVars(entry.command, vars), ...entry.args.map((arg) => resolveVars(String(arg), vars))],
     // The bundled skills call the server's individual MCP tools by name.
     codemode: false,

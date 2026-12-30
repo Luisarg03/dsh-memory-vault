@@ -4,6 +4,7 @@
 // command + args + env, with ${VAR} interpolation done here so the resolved
 // config is absolute paths only).
 import { readFileSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { join } from 'node:path'
 
 /** The server name every client sees; matches the manual configs users already have. */
@@ -36,7 +37,7 @@ export function resolveVars(value, vars) {
 
 /** Resolves a spec entry to PI's config shape: { command, args, env }. */
 export function buildMcpConfig(entry, { serverDir, env = process.env }) {
-  const vars = { SERVER_DIR: serverDir, ...env }
+  const vars = { ...env, MEMORY_PATH: env.MEMORY_PATH || join(homedir(), '.memories'), SERVER_DIR: serverDir, NODE_BINARY: process.execPath }
   return {
     command: resolveVars(entry.command, vars),
     args: entry.args.map((arg) => resolveVars(String(arg), vars)),

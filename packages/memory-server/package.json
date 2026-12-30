@@ -1,0 +1,24 @@
+{
+  "name": "@luisarg/memory-server",
+  "version": "0.7.0",
+  "type": "module",
+  "description": "Client-independent MCP memory server: Markdown vaults, SQLite search and workspace routing",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Luisarg03/dsh-memory-vault.git"
+  },
+  "bin": {
+    "memory-vault": "bin/memory-vault.mjs"
+  },
+  "files": ["bin/", "server/", "vault/"],
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "vitest": "^5.0.5"
+  }
+}

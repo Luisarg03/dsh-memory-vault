@@ -9,6 +9,7 @@ export const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
 
 /** The packages published to npm. Kept in lockstep: same version, one tag. */
 export const PACKAGES = [
+  'packages/memory-server',
   'packages/memory-mcp',
   'packages/memory-auto',
   'packages/memory-pi',
@@ -51,7 +52,7 @@ export function versionProblems(files) {
 
 /** Only these runtime and maintenance assets ship from the Python server. */
 export const SERVER_FILES = [
-  '__init__.py', 'cli.py', 'launcher.mjs', 'mcp-servers.json', 'pip_bootstrap.py',
+  '__init__.py', 'cli.py', 'launcher.mjs', 'runtime.mjs', 'mcp-servers.json', 'pip_bootstrap.py',
   'pyproject.toml', 'rebuild_index.py', 'registry.py', 'requirements.txt', 'server.py',
   'store.py', 'tags.py', 'uv.lock', 'vault_ops.py', 'routing.py', 'vault_admin.py', 'migration.py',
 ]
@@ -84,6 +85,7 @@ export const REQUIRED_ADAPTER_FILES = [
 
 /** The required file list for one package directory. */
 export function requiredFilesFor(dir) {
+  if (dir === 'packages/memory-server') return [...REQUIRED_TARBALL_FILES, 'package/bin/memory-vault.mjs', 'package/vault/type-registry.yaml']
   return DSH_PACKAGES.has(dir) ? REQUIRED_DSH_FILES : REQUIRED_ADAPTER_FILES
 }
 

@@ -31,6 +31,8 @@ describe('buildMcpEntry', () => {
     const mcp = buildMcpEntry(entry, { serverDir: '/pkg/server', env: { HOME: '/home/u' } })
     expect(mcp).toEqual({
       type: 'local',
+      cwd: '.',
+      pool: false,
       command: ['uv', 'run', '--directory', '/pkg/server', 'python', 'server.py'],
       codemode: false,
       environment: { MEMORY_PATH: '/home/u/.memories' },
@@ -59,8 +61,8 @@ describe('loadSpec', () => {
 
   it('reads the bundled spec', () => {
     const spec = loadSpec(PKG_DIR)
-    expect(spec.command).toBe('uv')
-    expect(spec.args).toContain('server.py')
+    expect(spec.command).toBe('${NODE_BINARY}')
+    expect(spec.args).toEqual(['${SERVER_DIR}/runtime.mjs'])
   })
 
   it('throws a build hint when the bundle is missing', () => {
@@ -92,8 +94,10 @@ describe('OpenCode V2 plugin', () => {
     const server = servers.get(SERVER_NAME)
 
     expect(server.type).toBe('local')
-    expect(server.command[0]).toBe('uv')
-    expect(server.command).toContain(SERVER_DIR)
+    expect(server.command[0]).toBe(process.execPath)
+    expect(server.command).toContain(join(SERVER_DIR, 'runtime.mjs'))
+    expect(server.cwd).toBe('.')
+    expect(server.pool).toBe(false)
     expect(server.codemode).toBe(false)
     expect(server.environment.MEMORY_PATH).toBe(`${process.env.HOME ?? ''}/.memories`)
   })
