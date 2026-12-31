@@ -1,5 +1,26 @@
 # Releasing & version tags
 
+## Release 0.7.2
+
+All five packages remain versioned together. This release includes:
+
+- Nullable optional MCP arguments, safe omission defaults and controlled argument errors.
+- Workspace-binding safeguards in brain/checkpoint skills and installed-skill drift checks.
+- Mandatory duplicate-search guidance before nonempty checkpoints, with regression coverage.
+- Patched the workspace's transitive `ws` dependency to 8.23.4 for current DoS advisories.
+- Native Codex, PI, OpenCode and DSH smoke runners, hot-reload documentation and
+  a verifier for isolated real DSH Web tool traces.
+
+Tests use synthetic vaults. Existing vault data, permissions and bindings are not
+migrated or rewritten. Reconnect long-lived MCP processes after upgrading and
+reload installed skills separately. Codex API reload is not proven to refresh
+existing direct tool bindings. DSH Web retains a process-global MCP connection:
+switching UI workspaces does not provide per-session routing or content isolation.
+Native DSH plugin SDK constraints remain unchanged.
+
+See [testing](testing.md), [hot reload](hot-reload.md) and
+[compatibility](compatibility.md) for measured evidence and limitations.
+
 ## Release 0.7.1
 
 Version 0.7.1 adds a fifth package, `@luisarg/memory-server`, to the

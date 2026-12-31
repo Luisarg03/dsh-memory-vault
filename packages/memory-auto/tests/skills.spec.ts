@@ -39,6 +39,17 @@ describe('memory-auto bundled skills', () => {
     // must point at them rather than becoming a third copy.
     expect(content).toContain('/checkpoint')
     expect(content).not.toMatch(/ENTRY_TYPE_GLOSS|store_decision/)
+    expect(content).toContain('does not activate automatic')
+    expect(content).toContain('Without that plugin')
+  })
+
+  it('does not substitute context for the required duplicate search', async () => {
+    const [candidate] = await skillsProvider.list({})
+    if (candidate === undefined) throw new Error('provider listed no candidate')
+    const { content } = await skillsProvider.get(candidate, {})
+    expect(content).toContain('actual `search_memory` results for the same project/topic')
+    expect(content).toContain('not replace the duplicate search')
+    expect(content).toContain('Do not write if that required search fails.')
   })
 
   it('resolves to undefined instead of throwing when a body is unloadable', async () => {

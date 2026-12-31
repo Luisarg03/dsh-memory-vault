@@ -136,6 +136,31 @@ describe('skill contract: tags and cross-project behavior', () => {
     return skill.content
   }
 
+  it('checks connection identity without guessing a legacy vault or tool prefix', async () => {
+    for (const name of ['brain', 'checkpoint']) {
+      const content = await body(name)
+      expect(content).toContain('binding.workspace')
+      expect(content).toContain('binding.project')
+      expect(content).toContain('binding.default_vault')
+      expect(content).toContain('explicitly intended')
+      expect(content).toContain('Never invent a prefix')
+      expect(content).not.toContain('mcp__memory__')
+      expect(content).not.toContain('ls "${DSH_MEMORY_PATH')
+    }
+  })
+
+  it('bundles the same binding safeguards for PI and OpenCode', async () => {
+    for (const adapter of ['memory-pi', 'memory-opencode']) {
+      for (const name of ['brain', 'checkpoint']) {
+        const content = await readFile(join(PACKAGE_ROOT, '..', adapter, 'skills', name, 'SKILL.md'), 'utf8')
+        expect(content).toContain('binding.workspace')
+        expect(content).toContain('binding.default_vault')
+        expect(content).not.toContain('mcp__memory__')
+        expect(content).not.toContain('~/.memories')
+      }
+    }
+  })
+
   it('checkpoint reuses catalog tags, allows new ones, and reports the true response', async () => {
     const content = await body('checkpoint')
     expect(content).toContain('list_tags')
@@ -159,6 +184,14 @@ describe('skill contract: tags and cross-project behavior', () => {
     expect(content).toContain('Do not search again to verify a receipt')
     expect(content).toContain('exact same payload')
     expect(content).toContain('N store calls')
+  })
+
+  it('checkpoint requires an actual duplicate search before any non-empty capture', async () => {
+    const content = await body('checkpoint')
+    expect(content).toContain('Before the first `store_*`')
+    expect(content).toContain('A `get_context` packet is not a duplicate-search result, even when empty.')
+    expect(content).toContain('same topic and project')
+    expect(content).toContain('If the required search fails, stop capture instead of writing.')
   })
 
   it('checkpoint makes Git opt-in and never stages unrelated files', async () => {

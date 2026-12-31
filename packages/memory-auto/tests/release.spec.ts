@@ -220,8 +220,8 @@ describe('bundled adapter skills', () => {
   // build rather than silently shipping the wrong server name. The check is
   // deliberately cheap and reads only the generated files.
   const adapterSkills = [
-    { pkg: 'packages/memory-pi', prefix: 'mcp__memory-server__*' },
-    { pkg: 'packages/memory-opencode', prefix: 'memory-server_*' },
+    { pkg: 'packages/memory-pi' },
+    { pkg: 'packages/memory-opencode' },
   ]
 
   it('ships legacy recall as a separate, optional skill reference', () => {
@@ -236,8 +236,8 @@ describe('bundled adapter skills', () => {
     }
   })
 
-  it('generates every adapter skill with that adapter\'s server name and prefix', () => {
-    for (const { pkg, prefix } of adapterSkills) {
+  it('generates adapter skills with catalog-resolved tools and no stale DSH prefix', () => {
+    for (const { pkg } of adapterSkills) {
       const skillsDir = join(ROOT, pkg, 'skills')
       const skillFiles = existsSync(skillsDir)
         ? readdirSync(skillsDir, { withFileTypes: true })
@@ -250,12 +250,10 @@ describe('bundled adapter skills', () => {
         const text = readFileSync(file, 'utf8')
         expect(text, `${file} still carries the DSH name`).not.toContain('named `memory`')
         expect(text, `${file} still carries the DSH prefix`).not.toContain('mcp__memory__')
-        if (text.includes('plugin\'s tools')) {
-          expect(text, `${file} should name memory-server`).toContain('named `memory-server`')
-          expect(text, `${file} should use the adapter prefix`).toContain(prefix)
-          if (pkg.endsWith('memory-opencode')) {
-            expect(text, `${file} still carries the PI prefix`).not.toContain('mcp__memory-server__')
-          }
+        if (text.includes('binding.workspace')) {
+          expect(text, `${file} should validate the vault`).toContain('binding.default_vault')
+          expect(text, `${file} should resolve actual tools`).toContain("host's catalog")
+          expect(text, `${file} should not invent a PI prefix`).not.toContain('mcp__memory-server__')
         }
       }
     }

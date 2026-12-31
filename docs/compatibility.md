@@ -1,6 +1,6 @@
 # Client compatibility
 
-This assessment covers the `0.6.0` packages. It distinguishes protocol interoperability
+This assessment covers the `0.7.2` release and historical `0.6.0` findings. It distinguishes protocol interoperability
 from native plugin compatibility. Passing one does not establish the other.
 
 ## Version 0.7.1: standalone runtime
@@ -17,6 +17,31 @@ unbound thread workspace through this executable.
 The reproducible check is `node scripts/smoke-codex.mjs`. It uses temporary data,
 no copied authentication and no model calls. This validates Codex's native MCP
 transport/tool execution, not model behavior or installation of optional skills.
+
+DSH **0.4.0-rc.2** also passed an actual native CLI host check through
+`node scripts/smoke-dsh.mjs --no-model`: 13 tools, synthetic write/read identity,
+workspace authorization, frozen binding until connector restart and fresh skill
+body loading in the same process/Agent/Session. Both the checkout runtime and
+installed server 0.7.1 passed. This uses DSH's native MCP manager/server, not the
+optional `memory-mcp`/`memory-auto` bundles. After an explicitly authorized
+credential repair, a separate headless model run exposed empty-string placeholders
+for optional MCP arguments. Version 0.7.2 advertises nullable optional fields,
+treats their `null` values as omitted and reports invalid arguments as tool errors.
+The rebuilt checkout passed a model-driven brain/checkpoint/reload/recall sequence
+with `ibm-opencode/gpt-6-luna` and `ibm-opencode/gpt-6.2-sol` in the same
+process/session per run. This contract fix ships in 0.7.2, not 0.7.1; that release's passing evidence remains the no-model check.
+A stricter `gpt-6-luna` repetition omitted the checkpoint's pre-write duplicate
+search and correctly failed the smoke, despite successful store/recall. A bounded
+comparison passed 2/3 baseline runs and 3/3 runs after clarifying that a context
+packet is not an actual duplicate search; this is not a deterministic guarantee.
+The actual Web UI also passed the isolated native-tool-preset workflow with
+`gpt-6.2-sol`: reconnect via fixture/native API, checkpoint, read-back identity,
+fresh skill body and repeated checkpoint without another write. A second UI
+workspace still received the launch workspace's binding; the skill refused
+capture, but this is not automatic per-session routing or content isolation.
+The user's standard preset and an ordinary UI reconnect button were not tested.
+See [Web browser validation](testing.md#dsh-web-browser-validation) and
+[native CLI testing](testing.md#dsh-native-cli).
 
 The historical findings below apply to the 0.6.0 artifacts. In particular,
 the direct-uv and fresh-vault gaps are addressed in 0.7.1, while native DSH 0.4

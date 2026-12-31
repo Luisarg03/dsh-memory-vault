@@ -19,13 +19,13 @@ client integration packages and can be installed without cloning this repository
 ## Install and run
 
 ```sh
-npx --yes @luisarg/memory-server@0.7.1 --help
+npx --yes @luisarg/memory-server@0.7.2 --help
 ```
 
 For a new single-vault Codex connection:
 
 ```sh
-codex mcp add memory-server -- npx --yes @luisarg/memory-server@0.7.1
+codex mcp add memory-server -- npx --yes @luisarg/memory-server@0.7.2
 ```
 
 Use the same command/arguments in any compatible MCP stdio client. Keep existing
@@ -139,7 +139,7 @@ To install the resulting development tarball in a dedicated local directory:
 
 ```sh
 npm install --ignore-scripts --prefix /absolute/tools/memory-vault \
-  /absolute/releases/luisarg-memory-server-0.7.1.tgz
+  /absolute/releases/luisarg-memory-server-0.7.2.tgz
 node /absolute/tools/memory-vault/node_modules/@luisarg/memory-server/bin/memory-vault.mjs --help
 ```
 
@@ -157,4 +157,4 @@ To test an installed tarball rather than the checkout, set `MEMORY_SERVER_BIN`
 to its absolute `bin/memory-vault.mjs` path when running the smoke script.
 
 The installed executable is `memory-vault`; npm-based MCP configuration can use
-`npx --yes @luisarg/memory-server@0.7.1`. Pin a verified version for long-lived use.
+`npx --yes @luisarg/memory-server@0.7.2`. Pin a verified version for long-lived use.

@@ -45,6 +45,12 @@ jobs:
       # testing the un-bundled tree would leave both unverified until release day.
       - name: Build
         run: pnpm build
+      - name: Memory skill installation contracts
+        run: >-
+          node scripts/check-memory-installation.mjs
+          --skills packages/memory-mcp/skills
+          --skills packages/memory-pi/skills
+          --skills packages/memory-opencode/skills
       - name: Test
         run: pnpm -r test
       # Catches a package.json/tag/lockstep mistake before a tag exists, so the

@@ -89,7 +89,7 @@ class MemoryRouter:
 
     def require_binding(self) -> dict:
         if self.binding is None:
-            raise RoutingError("setup_required", "Workspace is not bound. Ask the user to register/bind it with cli.py, then reconnect.")
+            raise RoutingError("setup_required", f"This MCP connection started without a binding for workspace {self.workspace!r}. If it is already registered, reconnect this MCP connection; do not register it again. Otherwise explicitly bind it with cli.py, then reconnect. Tool arguments cannot reload the connection binding.")
         return self.binding
 
     def binding_info(self) -> dict:
