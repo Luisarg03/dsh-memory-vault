@@ -108,7 +108,7 @@ describe('OpenCode V2 plugin', () => {
     expect(servers.get(SERVER_NAME)).toBe(userServer)
   })
 
-  it('registers the bundled Markdown with descriptions and direct MCP tool names', async () => {
+  it('registers bundled Markdown with descriptions and catalog-resolved MCP tools', async () => {
     const { skills } = await setup()
     expect([...skills.keys()]).toEqual(['brain', 'checkpoint', 'checkpoint-auto'])
     for (const [name, skill] of skills) {
@@ -117,8 +117,11 @@ describe('OpenCode V2 plugin', () => {
       expect(skill.description).toMatch(/\S/)
       expect(skill.content).not.toMatch(/^---\r?\n/)
     }
-    expect(skills.get('brain').content).toContain('memory-server_')
-    expect(skills.get('checkpoint').content).toContain('memory-server_')
+    for (const name of ['brain', 'checkpoint']) {
+      expect(skills.get(name).content).toContain("host's catalog")
+      expect(skills.get(name).content).toContain('binding.default_vault')
+      expect(skills.get(name).content).not.toContain('mcp__memory__')
+    }
   })
 
   it('keeps a user skill with the same name and a different ID', async () => {

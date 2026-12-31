@@ -12,6 +12,11 @@ whenToUse: "/checkpoint-auto — what the automatic capture does, and its knobs"
 
 # Automatic capture (memory-auto)
 
+Installing this skill or the standalone MCP server does not activate automatic
+capture. The behavior below applies only when the separate `memory-auto` plugin
+is installed, compatible with the DSH host, and enabled. Without that plugin,
+use an explicitly requested `/checkpoint`; do not emulate hooks or background jobs.
+
 ## Routed connections
 
 With `MEMORY_VAULTS_CONFIG`, `MEMORY_WORKSPACE` pins one workspace per connection.
@@ -58,8 +63,10 @@ four seconds; forced process termination may still lose a pending capture.
 Automatic and manual capture write to the same vault. Always search before writing — that
 is step 3 of `/checkpoint`. A manual `/checkpoint` right after an automatic one should
 normally add nothing: say so instead of writing a second copy of the same thing.
-Reuse known context, search results and tags rather than repeating preparation
-for each candidate. Successful MCP writes complete capture; Git is optional and
+Reuse the binding, actual `search_memory` results for the same project/topic,
+and known tags across candidates. A `get_context` packet does
+not replace the duplicate search. Do not write if that required search fails.
+Successful MCP writes complete capture; Git is optional and
 requires an explicit commit request. Do not run read-back searches for every
 successful write unless the user requests verification or a receipt is invalid.
 

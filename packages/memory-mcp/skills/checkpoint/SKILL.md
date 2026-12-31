@@ -1,5 +1,7 @@
 ---
 name: checkpoint
+metadata:
+  memory-vault-contract: workspace-binding-v1
 description: >-
   Capture what a session produced into the memory vault as decision, fact, learning and
   convention entries through the memory plugin's tools, with bounded preparation calls. Use when
@@ -10,12 +12,26 @@ whenToUse: "/checkpoint [topic] — with no argument it reviews the whole sessio
 
 # Checkpoint — capture the session
 
+For a non-empty checkpoint, verify the binding, search for duplicates, then
+write. A `get_context` packet is not a duplicate-search result, even when empty.
+Before the first `store_*`, obtain `search_memory` results for this topic and
+confirmed project, or reuse actual `search_memory` results already available
+for that same topic and project. An explicit request to save one fact does not
+waive this step. If the required search fails, stop capture instead of writing.
+
 ## Router mode
 
 When routing is configured, reuse the binding already returned by `get_context`
 in this connection. Only if unknown, call `get_context({})` once. Use its project and default vault for ordinary
 writes. Other authorized projects remain searchable when explicitly requested;
 an explicit `vault_id` selects only an already authorized destination.
+Before any search or write, check `binding.workspace`, `binding.project` and
+`binding.default_vault` against the intended workspace and privacy scope. If
+the binding is wrong, stop and reconnect from the correct workspace; changing
+`project` or `vault_id` cannot repair it. A changed session directory or Web UI
+project does not rebind the connection. If routing was expected but no `binding`
+is returned, stop and request a separate configuration fix and reconnection.
+Use legacy single-vault mode only when it was explicitly intended and confirmed.
 If a memory belongs to another privacy scope or its destination is uncertain,
 ask the user before writing. Tags never grant access or create a vault.
 On `setup_required`, stop this invocation immediately. Do not retry with other
@@ -31,8 +47,9 @@ Capture project-specific technical context in profiles; never replicate a person
 biography across work vaults. A decision should concisely state its context, choice,
 reason and material trade-offs, not only what changed.
 
-Write into the vault through the memory plugin's tools (`mcp__memory__*` when the server
-is named `memory`). Never edit `memory.db` or the entry Markdown by hand: the tools keep
+Resolve the actual server and tool names from the host's catalog; native tools
+and documented MCP proxies can expose different names. Never invent a prefix.
+Write into the vault through those tools. Never edit `memory.db` or the entry Markdown by hand: the tools keep
 the Markdown source and the derived index in sync.
 
 The `memory-auto` plugin runs this **same** procedure automatically — that is what its
@@ -42,13 +59,12 @@ search first (step 3).
 
 ## 1. Resolve the project
 
-`project` is the folder key under `<vault>/projects/` (nested keys like `<org>/<repo>`
-work); a misspelled name silently creates a new project, so verify — never guess:
-
-1. `Memory project:` in the closest `AGENTS.md` walking up from the cwd wins.
-2. Otherwise list the vault and match: `ls "${DSH_MEMORY_PATH:-$HOME/.memories}"/projects/`.
-3. It is not always the repo basename — it can be the `package.json` name or a curated name. Reuse the key the vault already uses for this work.
-4. Unknown or ambiguous? Ask before writing. Do not infer a new project key.
+Use the confirmed connection binding, not a folder name or a vault path from
+an older skill. Only if `get_context` is absent and legacy single-vault mode was
+explicitly confirmed, reuse a project already confirmed by the user or an
+existing `Memory project:` instruction. Unknown or ambiguous? Ask before writing.
+Do not list vault directories, infer a key from the repo basename, or silently
+create a new project to compensate for a missing or incorrect connection.
 
 ## 2. Decide what qualifies
 
@@ -71,8 +87,9 @@ qualifies, say so and write nothing — an empty checkpoint is a valid outcome.
 different casing **updates** the existing entry; changing one word creates a **new** one.
 
 Use one bounded `search_memory` call for the checkpoint topic, not one per entry.
-Scope it to the confirmed project with `max_results: 20`. Reuse relevant results
-already available in this session. Only search again for a specific ambiguity.
+Scope it to the confirmed project with `max_results: 20`. Reuse actual
+`search_memory` results for the same project and topic already available in this
+session, not a `get_context` packet. Only search again for a specific ambiguity.
 Sources require a separate `entry_type: "source"` search without `project`.
 
 Then consult the tag catalog once for the whole checkpoint — never dump it whole:

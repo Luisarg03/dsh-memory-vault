@@ -80,7 +80,7 @@ First Python environment setup may require network.
 For a **new** Codex memory connection, use the pinned npm package:
 
 ```sh
-codex mcp add memory-server -- npx --yes @luisarg/memory-server@0.7.1
+codex mcp add memory-server -- npx --yes @luisarg/memory-server@0.7.2
 codex mcp list
 ```
 
@@ -141,14 +141,14 @@ adapter does not replace them.
 These install client integrations, not a different memory server:
 
 ```sh
-opencode plugin add @luisarg/memory-opencode@0.7.1
-pi install npm:@luisarg/memory-pi@0.7.1
+opencode plugin add @luisarg/memory-opencode@0.7.2
+pi install npm:@luisarg/memory-pi@0.7.2
 ```
 
 For DSH in the declared `^0.3.0-rc.2` range, install the manual integration:
 
 ```sh
-dsh plugin --profile web add @luisarg/memory-mcp@0.7.1
+dsh plugin --profile web add @luisarg/memory-mcp@0.7.2
 ```
 
 Only if you want automatic capture, add `memory-auto` separately. It is enabled
@@ -156,7 +156,7 @@ by default when activated and can make additional model calls and save memories
 without an explicit checkpoint:
 
 ```sh
-dsh plugin --profile web add @luisarg/memory-auto@0.7.1
+dsh plugin --profile web add @luisarg/memory-auto@0.7.2
 ```
 
 - Version 0.7.1 PI/OpenCode adapters share first-vault setup and uv/pip fallback.
@@ -235,7 +235,7 @@ vaults automatically. Back up and test copies before changing storage or rebuild
 | Symptom | Check |
 |---|---|
 | `setup_required`, but the binding exists | Reconnect. A new chat can reuse an old server process. |
-| Existing chats still use old code | Finish active work, reconnect or fully restart, then resume chats. |
+| Existing chats still use old code | Finish active work, then reconnect the MCP or reload client resources. See [hot reload](docs/hot-reload.md); restart only if the client cannot replace the connection. |
 | Initialization refuses a directory | It has files but no regular `type-registry.yaml`. Inspect it or choose a new directory; do not overwrite it. |
 | Python preparation fails | Check Python/venv, uv if installed, network and writable runtime/cache directories. |
 | DSH rejects a plugin | Check native plugin compatibility, not just MCP protocol support. |
@@ -271,6 +271,7 @@ publish them. See [release checks](docs/releasing.md).
 
 ## More documentation
 
+- [Installed-client checks and testing levels](docs/testing.md)
 - [Package selection, server-only setup and migration](docs/packages.md)
 - [Standalone runtime and Codex setup](packages/memory-server/README.md)
 - [Architecture and optional automation](docs/architecture.md)

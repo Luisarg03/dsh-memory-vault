@@ -5,8 +5,8 @@ to search and save memories from Codex, PI, OpenCode or DeepSeek Harness. The
 other packages add host integration or automation; they are not prerequisites
 for the standalone server.
 
-This guide describes the `0.7.1` packages. They share a release version, not a
-host compatibility range. A package numbered `0.7.1` can still require DSH `0.3`.
+This guide describes the `0.7.2` packages. They share a release version, not a
+host compatibility range. A package numbered `0.7.2` can still require DSH `0.3`.
 
 ## The five packages at a glance
 
@@ -47,7 +47,7 @@ This Cordis bundle bootstraps the bundled runtime/vault when needed, configures
 DSH's MCP client and registers `brain` and `checkpoint` skills. It is a host
 integration, not a second storage engine.
 
-Its published `0.7.1` metadata declares the DSH `0.3` range. Do not force it into
+Its published `0.7.2` metadata declares the DSH `0.3` range. Do not force it into
 DSH `0.4` by removing compatibility checks. Use native MCP configuration instead.
 
 ### `memory-auto`: optional DSH automation
@@ -109,7 +109,7 @@ automation daemon. They can be installed separately. Merely discovering the
 For a **new** Codex connection:
 
 ```sh
-codex mcp add memory-server -- npx --yes @luisarg/memory-server@0.7.1
+codex mcp add memory-server -- npx --yes @luisarg/memory-server@0.7.2
 codex mcp list
 ```
 
@@ -145,7 +145,7 @@ Replace `/absolute/path/to/vaults.json` before using it:
         command: npx
         args:
           - --yes
-          - '@luisarg/memory-server@0.7.1'
+          - '@luisarg/memory-server@0.7.2'
           - serve
           - --registry
           - /absolute/path/to/vaults.json

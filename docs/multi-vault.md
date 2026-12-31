@@ -138,6 +138,12 @@ OpenCode and PI translate both variables from the canonical server spec. DSH's
 patch forwards them as well. They must identify the actual workspace; the server
 does not infer it from its own cwd, which launchers may change to the server folder.
 An existing manual MCP definition still wins and must forward the variables itself.
+Installing a newer runtime does not switch an existing `MEMORY_PATH` connection
+into router mode. Check global and project-level MCP definitions and user skills:
+an older project override can still launch the legacy server or pin its cwd to
+the server directory. Preserve the actual session cwd (or forward it explicitly
+as `MEMORY_WORKSPACE`), configure the registry, and reconnect. Do not copy vaults
+or change bindings merely to repair a stale client definition.
 Use separate connections/profiles for different workspaces. In DSH, automatic
 capture refuses sessions whose root differs from the pinned connection.
 

@@ -300,6 +300,50 @@ class RoutingTests(unittest.TestCase):
             "--project", "new-project", "--default", "personal", "--read", "personal", "shared"]), 0)
         self.assertEqual(load_config(self.config_path)["workspaces"][str(self.workspace)]["project"], "new-project")
 
+    def test_mcp_onboarding_then_reconnect_preserves_the_authorized_scope(self):
+        unknown = self.root / "recruiting"
+        unknown.mkdir()
+
+        async def exercise():
+            params = StdioServerParameters(command=sys.executable, args=["-B", str(SERVER / "server.py")],
+                env={**os.environ, "MEMORY_VAULTS_CONFIG": str(self.config_path), "MEMORY_WORKSPACE": str(unknown)})
+            async with stdio_client(params) as streams:
+                async with ClientSession(*streams) as session:
+                    await session.initialize()
+                    result = await session.call_tool("get_context", {})
+                    self.assertTrue(result.is_error)
+                    failure = json.loads(result.content[0].text)
+                    self.assertEqual(failure["code"], "setup_required")
+                    self.assertIn(str(unknown), failure["message"])
+                    self.assertIn("connection started", failure["message"])
+                    self.assertEqual(admin_main(["--config", str(self.config_path), "workspace", "bind", str(unknown),
+                        "--project", "recruiting", "--default", "personal", "--read", "personal"]), 0)
+                    for arguments in ({}, {"project": "local"}, {"vault_id": "work"}):
+                        result = await session.call_tool("get_context", arguments)
+                        self.assertTrue(result.is_error)
+                        self.assertEqual(json.loads(result.content[0].text)["code"], "setup_required")
+
+            async with stdio_client(params) as streams:
+                async with ClientSession(*streams) as session:
+                    await session.initialize()
+                    result = await session.call_tool("get_context", {"query": "cache"})
+                    self.assertFalse(result.is_error)
+                    packet = json.loads(result.content[0].text)
+                    self.assertEqual(packet["binding"]["workspace"], str(unknown))
+                    self.assertEqual(packet["binding"]["project"], "recruiting")
+                    self.assertEqual(packet["binding"]["read_vaults"], ["personal"])
+                    self.assertEqual(packet["binding"]["write_vaults"], ["personal"])
+                    self.assertTrue(packet["related"])
+                    self.assertEqual({entry["vault_id"] for entry in packet["related"]}, {"personal"})
+                    self.assertNotIn("confidential", json.dumps(packet))
+                    for tool, arguments in (("get_profile", {"vault_id": "work", "project": "private"}),
+                                            ("store_fact", {"vault_id": "work", "content": "Never write this", "tags": ["cache"]})):
+                        result = await session.call_tool(tool, arguments)
+                        self.assertTrue(result.is_error)
+                        self.assertEqual(json.loads(result.content[0].text)["code"], "vault_unavailable")
+
+        asyncio.run(exercise())
+
     def test_mcp_enforces_every_data_tool(self):
         async def exercise():
             params = StdioServerParameters(command=sys.executable, args=["-B", str(SERVER / "server.py")],
@@ -344,6 +388,61 @@ class RoutingTests(unittest.TestCase):
                     })
                     self.assertFalse(preview.is_error)
                     self.assertEqual(json.loads(preview.content[0].text)["id"], saved_id)
+        asyncio.run(exercise())
+
+    def test_mcp_null_optional_arguments_preserve_defaults_and_permissions(self):
+        async def exercise():
+            params = StdioServerParameters(command=sys.executable, args=["-B", str(SERVER / "server.py")],
+                env={**os.environ, "MEMORY_VAULTS_CONFIG": str(self.config_path), "MEMORY_WORKSPACE": str(self.workspace)})
+            async with stdio_client(params) as streams:
+                async with ClientSession(*streams) as session:
+                    await session.initialize()
+                    tools = {tool.name: tool for tool in (await session.list_tools()).tools}
+                    for tool in tools.values():
+                        required = tool.input_schema.get("required", [])
+                        for key, schema in tool.input_schema["properties"].items():
+                            if key not in required:
+                                self.assertIn({"type": "null"}, schema["anyOf"], (tool.name, key))
+                    self.assertEqual(tools["store_fact"].input_schema["properties"]["content"]["type"], "string")
+                    result = await session.call_tool("get_context", {"project": None, "query": None})
+                    self.assertFalse(result.is_error)
+                    packet = json.loads(result.content[0].text)
+                    self.assertEqual(packet["binding"]["project"], "local")
+                    self.assertEqual(packet["binding"]["default_vault"], "personal")
+                    arguments = {key: None for key in tools["store_fact"].input_schema["properties"]
+                                 if key not in ("project", "content")}
+                    arguments.update(project="local", content="Nullable synthetic MCP fact")
+                    result = await session.call_tool("store_fact", arguments)
+                    self.assertFalse(result.is_error)
+                    receipt = json.loads(result.content[0].text)
+                    self.assertEqual(receipt["project"], "local")
+                    result = await session.call_tool("get_context", {})
+                    self.assertIn(receipt["id"], [entry["entry_id"] for entry in json.loads(result.content[0].text)["entries"]])
+                    result = await session.call_tool("update_memory_tags", {
+                        "project": "local", "entry_type": "fact", "id": receipt["id"],
+                        "tags": ["cache"], "dry_run": None, "expected_revision": None, "vault_id": None,
+                    })
+                    self.assertFalse(result.is_error)
+                    preview = json.loads(result.content[0].text)
+                    self.assertTrue(preview["dry_run"])
+                    self.assertNotEqual(preview["before"], preview["after"])
+                    result = await session.call_tool("update_memory_tags", {
+                        "project": "local", "entry_type": "fact", "id": receipt["id"],
+                    })
+                    self.assertEqual(json.loads(result.content[0].text)["before"], preview["before"])
+                    for overrides, code in (({"vault_id": "work"}, "vault_unavailable"),
+                                            ({"routing_conflict": True}, "routing_conflict"),
+                                            ({"workspace": None}, "permission_denied"),
+                                            ({"project": None}, "invalid_arguments")):
+                        result = await session.call_tool("store_fact", {**arguments, **overrides})
+                        self.assertTrue(result.is_error)
+                        self.assertEqual(json.loads(result.content[0].text)["code"], code)
+                    for arguments in ({"project": "", "query": ""}, {"query": False}):
+                        result = await session.call_tool("get_context", arguments)
+                        self.assertTrue(result.is_error)
+                        self.assertEqual(json.loads(result.content[0].text)["code"], "invalid_arguments")
+                    result = await session.call_tool("get_context", {})
+                    self.assertFalse(result.is_error)
         asyncio.run(exercise())
 
     def test_mcp_validates_read_arguments_and_search_result_bounds(self):

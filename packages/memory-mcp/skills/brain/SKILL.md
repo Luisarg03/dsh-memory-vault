@@ -1,5 +1,7 @@
 ---
 name: brain
+metadata:
+  memory-vault-contract: workspace-binding-v1
 description: >-
   Read what the memory vault already knows: topic search, recall by project, the user
   profile, and full project dumps, through the memory plugin's MCP tools. Use when the
@@ -11,8 +13,10 @@ whenToUse: "/brain <query> · /brain profile · /brain export <project>"
 
 # Brain — read from the vault
 
-Read the OKF Markdown knowledge base through the memory plugin's tools —
-`mcp__memory__*` when the server is named `memory`. Never read its derived
+Read the OKF Markdown knowledge base through the configured memory MCP tools.
+Resolve the actual server and tool names from the host's catalog; native tools
+and documented MCP proxies can expose different names. Never invent a prefix.
+Never read its derived
 `memory.db` or edit entries by hand. This skill is read-only; capture is
 `/checkpoint`.
 
@@ -23,14 +27,22 @@ For ordinary workspace recall on a routed connection, the entire procedure is:
 
 1. Call `get_context({})` exactly once. Omit `project`, paths and `query`:
    the connection already knows its workspace, project and authorized vaults.
-2. Answer from the returned packet, then stop. Its `profile` is already the
+2. Check `binding.workspace`, `binding.project` and `binding.default_vault`
+   against the intended workspace and privacy scope before using the packet.
+   A wrong binding means stop and reconnect from the correct workspace, not
+   retry with another `project` or `vault_id`. Changing a session directory or
+   a Web UI project does not rebind an existing connection.
+3. Answer from the returned packet, then stop. Its `profile` is already the
    project profile: do not call `get_profile` again. Do not run `search_memory`,
    `list_tags`, `export_memories`, filesystem/Git discovery, or another skill.
 
 `truncated: true`, an excerpted profile, missing data and empty results are valid
 compact responses, not reasons for another call. Disclose the limit; only expand
 when the user explicitly requests deeper or complete recall. For a legacy
-connection that still offers `get_context`, pass its already verified project.
+connection, use its already verified project only if single-vault mode was
+explicitly intended. If routing was expected but the response has no `binding`,
+stop: a new server executable alone does not enable routing. Request a separate
+configuration fix and reconnection; do not assume the legacy vault is correct.
 
 Only when the user explicitly selects another project or requests thematic,
 cross-project, or full recall may you depart from ordinary workspace recall.

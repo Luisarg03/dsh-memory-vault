@@ -616,6 +616,12 @@ def create_app(store: MemoryStore | MemoryRouter) -> Server:
         }},
     ))
     for tool in tool_defs:
+        properties = tool.input_schema["properties"]
+        required = tool.input_schema.get("required", [])
+        for key, schema in list(properties.items()):
+            if key not in required:
+                properties[key] = {"anyOf": [schema, {"type": "null"}],
+                                   "description": "Omit or pass null to use the default. " + schema.get("description", "")}
         if tool.name in ("get_context", "get_profile", "search_memory", "list_tags", "export_memories", "ping"):
             tool.annotations = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
     handlers = {
@@ -645,6 +651,9 @@ def create_app(store: MemoryStore | MemoryRouter) -> Server:
         arguments: dict[str, Any] = dict(params.arguments or {})
         if name not in handlers and name != "get_context":
             raise ValueError(f"Unknown tool: {name}")
+        definition = next(tool for tool in tool_defs if tool.name == name)
+        optional = set(definition.input_schema["properties"]) - set(definition.input_schema.get("required", []))
+        arguments = {key: value for key, value in arguments.items() if value is not None or key not in optional}
         started = time.perf_counter()
         target = store if isinstance(store, MemoryStore) else None
         try:
@@ -670,6 +679,10 @@ def create_app(store: MemoryStore | MemoryRouter) -> Server:
                 text = handlers[name](target, arguments)
         except RoutingError as error:
             return CallToolResult(content=[TextContent(type="text", text=json.dumps({"code": error.code, "message": str(error)}))], isError=True)
+        except ValueError:
+            return CallToolResult(content=[TextContent(type="text", text=json.dumps({
+                "code": "invalid_arguments", "message": "Invalid tool arguments; omit unused optional parameters or pass null, not empty-string placeholders."
+            }))], isError=True)
         if target is not None:
             _log_tool_call(name, arguments, path=target.storage_path / "tool-calls.log",
                            elapsed_ms=round((time.perf_counter() - started) * 1000, 3), response_chars=len(text))

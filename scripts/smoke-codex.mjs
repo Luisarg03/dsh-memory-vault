@@ -109,6 +109,22 @@ try {
   assert.ok(JSON.stringify(rejected).includes('setup_required'), JSON.stringify(rejected))
   assert.ok(!JSON.stringify(rejected).includes(content), JSON.stringify(rejected))
   assert.ok(JSON.stringify(await call('get_context', {})).includes(content))
+  if (process.argv.includes('--hot-reload')) {
+    const updated = JSON.parse(readFileSync(registry, 'utf8'))
+    updated.workspaces[unboundWorkspace] = { project: 'compatibility/codex-onboarded', default_vault: 'synthetic', read_vaults: ['synthetic'], write_vaults: ['synthetic'] }
+    writeFileSync(registry, JSON.stringify(updated))
+    const onboardedCall = () => request('mcpServer/tool/call', { threadId: unbound.thread.id, server: 'memory-server', tool: 'get_context', arguments: {} })
+    assert.ok(JSON.stringify(await onboardedCall()).includes('setup_required'))
+    await request('config/mcpServer/reload', null)
+    const refreshed = await onboardedCall()
+    assert.ok(refreshed.isError && JSON.stringify(refreshed).includes('setup_required'), JSON.stringify(refreshed))
+    const fresh = await request('thread/start', { cwd: unboundWorkspace, ephemeral: true })
+    const newConnection = await request('mcpServer/tool/call', { threadId: fresh.thread.id, server: 'memory-server', tool: 'get_context', arguments: {} })
+    assert.ok(newConnection.isError && JSON.stringify(newConnection).includes('setup_required'), JSON.stringify(newConnection))
+    assert.ok(JSON.stringify(await call('get_context', {})).includes(content))
+    assert.equal(child.exitCode, null)
+    console.log(JSON.stringify({ client: version, sameProcess: true, activeThreadDirectToolCall: 'still setup_required after config/mcpServer/reload', newThreadSameWorkspace: 'still setup_required', modelTurnReload: 'not tested; hot reconnect is not established by this API', realVaultsTouched: false }))
+  }
   console.log(JSON.stringify({ client: version, tools: 13, ping: 'passed', storeAndRecall: 'passed', workspaceBinding: 'passed', unboundWorkspace: 'rejected', modelCalls: 0, realVaultsTouched: false }))
 } finally {
   if (child && child.exitCode === null) {

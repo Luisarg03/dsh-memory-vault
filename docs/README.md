@@ -7,6 +7,8 @@ stack: client-independent MCP memory, with optional DSH, PI and OpenCode integra
 
 - [packages.md](packages.md) — choose among the five npm packages, configure
   server-only memory, understand DSH automatic capture and migrate existing connections safely
+- [testing.md](testing.md) — installed-client drift checks, native acceptance and binding lifecycle tests
+- [hot-reload.md](hot-reload.md) — reconnect memory and reload skills without closing supported clients; tested boundaries and Codex caveats
 
 ## Architecture
 
